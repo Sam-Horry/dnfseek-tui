@@ -33,7 +33,7 @@ sudo dnf copr enable sam-horry/dnfseek
 sudo dnf install dnfseek
 ```
 
-It is currently built for Fedora 44 and Rawhide on x86_64,
+It is currently built for Fedora 44, 45 and Rawhide on x86_64,
 and updates arrive through `dnf upgrade`. If you would like dnfseek
 for other Fedora versions let me know!
 
@@ -56,14 +56,14 @@ asks for your sudo password (via `sudo -v`) before the interface starts.
 dnfseek
 ```
 
-| Key | Action |
-| ----- | -------- |
-| `tab` | Switch between search and package list |
-| `u` | Upgrade all packages |
-| `r` | Refresh package cache |
+| Key                   | Action                                                 |
+| --------------------- | ------------------------------------------------------ |
+| `tab`                 | Switch between search and package list                 |
+| `u`                   | Upgrade all packages                                   |
+| `r`                   | Refresh package cache                                  |
 | `i` / `x` / `e` / `g` | Install / remove / reinstall / update selected package |
-| `d` | Show dependencies |
-| `space` | Show package info |
+| `d`                   | Show dependencies                                      |
+| `space`               | Show package info                                      |
 
 Package lists are cached in `~/.cache/dnfseek` and refreshed if older than
 24 hours.
@@ -72,13 +72,13 @@ Using the built-in command palette (ctrl+p), you can change dnfseek's behaviour 
 available packages, or only search packages currently installed on your system.
 All the above actions can be performed from the command palette, as well as:
 
-| Command | Action |
-| --------- | -------- |
-| Search all | Search all available packages |
-| Search upgradeable | Search packages that have pending upgrades |
-| Search installed | Search installed packages |
-| Theme | Change the app theme |
-| Keys | Shows a help widget with a summary of available keys |
+| Command            | Action                                               |
+| ------------------ | ---------------------------------------------------- |
+| Search all         | Search all available packages                        |
+| Search upgradeable | Search packages that have pending upgrades           |
+| Search installed   | Search installed packages                            |
+| Theme              | Change the app theme                                 |
+| Keys               | Shows a help widget with a summary of available keys |
 
 ## Updating
 
@@ -95,7 +95,8 @@ uv tool upgrade dnfseek
 ## Notes
 
 - This tool is basically a wrapper for dnf, with only a few commands at the moment.
-- I have confirmed that this tool works on my personal Fedora laptop, running Fedora 44.
+- I have confirmed that this tool works on my personal Fedora laptop, running the latest
+  stable version of Fedora.
   It may work on other dnf-based systems, but they are untested,
   and I can't guarantee they will work.
 - This tool is provided as-is, use at your own risk. I am not liable if something goes

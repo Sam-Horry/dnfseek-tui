@@ -18,7 +18,7 @@ on:
 jobs:
   copr:
     runs-on: ubuntu-latest
-    container: fedora:44
+    container: fedora:45
     steps:
       - name: Install build tools
         run: dnf install -y copr-cli git python3 rpm-build tar gzip

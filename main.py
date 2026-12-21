@@ -90,10 +90,13 @@ FILTER_DEBOUNCE = 0.06  # seconds of quiet before the list is re-filtered
 # unfiltered full view — filtered results are capped at ``MAX_RESULTS``),
 # ``_populate_options`` shows the first ``LAZY_CHUNK`` immediately and
 # streams the rest in a background worker so the UI never blocks on the
-# ~1s cold rebuild of 78k options.
+# cold rebuild of 78k options. Chunks are deliberately small and yield with
+# ``asyncio.sleep(0)`` so key presses (including ctrl+c) are serviced between
+# them; OptionList's per-option height computation makes large chunks feel
+# like a freeze.
 LAZY_THRESHOLD = 2000
-LAZY_CHUNK = 2000
-LAZY_PAUSE = 0.01  # seconds between chunks (let the screen paint)
+LAZY_CHUNK = 500
+LAZY_PAUSE = 0.0  # yield to the event loop between chunks (no fixed sleep)
 
 # Live dnf5 transaction progress parsing (formats verified against a real
 # 5.4.5 capture, see PLAN.md). Downloads stream as
@@ -251,6 +254,13 @@ class DnfseekApp(App):
         # Bumped on every ``_populate_options``; a lazy full-list stream aborts
         # when its captured generation goes stale (see ``_populate_options_lazy``).
         self._populate_generation = 0
+        # True while a background cache refresh worker is in flight, and a
+        # token so a forced refresh replacing it doesn't clear the flag early.
+        self._cache_refreshing = False
+        self._cache_refresh_generation = 0
+        # Live subprocesses spawned by this app; terminated on quit/unmount and
+        # on worker cancellation so dnf/sudo children don't outlive the TUI.
+        self._procs: set[asyncio.subprocess.Process] = set()
 
     def compose(self) -> ComposeResult:
         """Build the widget tree. Widget ids are targeted by ``main.tcss``."""
@@ -373,19 +383,55 @@ class DnfseekApp(App):
             self.action_deps,
         )
 
+    async def _spawn(self, *args: str) -> asyncio.subprocess.Process:
+        """Spawn a PIPEd subprocess and track it for shutdown/cancellation."""
+        process = await asyncio.create_subprocess_exec(
+            *args,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        self._procs.add(process)
+        return process
+
+    @staticmethod
+    def _terminate(process: asyncio.subprocess.Process) -> None:
+        """Terminate a child process if it is still running (best-effort)."""
+        if process.returncode is None:
+            try:
+                process.terminate()
+            except ProcessLookupError:
+                pass
+
+    def _terminate_processes(self) -> None:
+        """Terminate every tracked child process (app quit/unmount)."""
+        for process in list(self._procs):
+            self._terminate(process)
+
+    async def _communicate(self, *args: str) -> tuple[int, bytes, bytes]:
+        """Run a PIPEd subprocess to completion; kill it if the worker is cancelled.
+
+        Returns ``(returncode, stdout, stderr)``. On ``CancelledError`` the child
+        is terminated so cancelling a worker (view switch, forced refresh, app
+        quit) doesn't leave a detached dnf/sudo process running.
+        """
+        process = await self._spawn(*args)
+        try:
+            stdout, stderr = await process.communicate()
+        except asyncio.CancelledError:
+            self._terminate(process)
+            raise
+        finally:
+            self._procs.discard(process)
+        return process.returncode or 0, stdout, stderr
+
     async def _dnf_list(self, args: list[str]) -> str | None:
         """Run an unprivileged ``dnf -q`` and return its stdout, or None on failure.
 
         Used to populate the cache (installed/available/upgradable). stdout/stderr
         are always PIPed — children must never write to the TUI terminal.
         """
-        process = await asyncio.create_subprocess_exec(
-            "dnf", "-q", *args,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        stdout, _ = await process.communicate()
-        if process.returncode != 0:
+        returncode, stdout, _ = await self._communicate("dnf", "-q", *args)
+        if returncode != 0:
             return None
         return stdout.decode()
 
@@ -489,39 +535,62 @@ class DnfseekApp(App):
             self._write_cache(AVAILABLE_CACHE, available_names),
             self._write_cache(UPGRADABLE_CACHE, upgradable_names),
         )
-        self._installed = set(installed_names)
-        self._available = set(available_names)
-        self._upgradable = set(upgradable_names)
-        self._rebuild_view_names(self._view_mode)
-        self._populate_options()
+        new_installed = set(installed_names)
+        new_available = set(available_names)
+        new_upgradable = set(upgradable_names)
+        changed = (
+            new_installed != self._installed
+            or new_available != self._available
+            or new_upgradable != self._upgradable
+        )
+        self._installed = new_installed
+        self._available = new_available
+        self._upgradable = new_upgradable
+        if changed:
+            self._rebuild_view_names(self._view_mode)
+            self._populate_options()
         self.notify("Package lists refreshed", severity="information")
 
-    async def _ensure_cache(self) -> None:
-        """Load the disk cache if needed, then refresh if it's stale."""
+    def _ensure_cache_loaded(self) -> None:
+        """Read the disk cache into memory if nothing is loaded yet."""
         if not self._installed and not self._available:
             self._load_cache()
-        if self._cache_is_stale():
-            await self.update_cache()
+
+    def _start_cache_refresh(self, force: bool = False) -> None:
+        """Start a background cache refresh (single-flight unless ``force``).
+
+        Never awaited by view switches: cached data is shown immediately and
+        the list is re-rendered when the refresh finishes. Runs in the
+        ``"cache"`` worker group so switching views doesn't cancel it.
+        """
+        if self._cache_refreshing and not force:
+            return
+        self._cache_refresh_generation += 1
+        generation = self._cache_refresh_generation
+        self._cache_refreshing = True
+
+        async def runner() -> None:
+            try:
+                await self.update_cache()
+            finally:
+                if generation == self._cache_refresh_generation:
+                    self._cache_refreshing = False
+
+        self.run_worker(
+            runner(),
+            name="refresh-cache",
+            group="cache",
+            exclusive=True,
+            exit_on_error=False,
+        )
 
     async def refresh_cache(self) -> None:
         """Command-palette entry point for "Refresh cache"."""
-        self.run_worker(
-            self.update_cache(),
-            name="refresh-cache",
-            group="cache",
-            exclusive=True,
-            exit_on_error=False,
-        )
+        self._start_cache_refresh(force=True)
 
     def action_refresh_cache(self) -> None:
         """``r`` key handler — same worker as the palette entry."""
-        self.run_worker(
-            self.update_cache(),
-            name="refresh-cache",
-            group="cache",
-            exclusive=True,
-            exit_on_error=False,
-        )
+        self._start_cache_refresh(force=True)
 
     def _rebuild_view_names(self, mode: str) -> None:
         """Set ``_view_names`` (and its casefolded twin ``_view_cf``) from the
@@ -629,27 +698,20 @@ class DnfseekApp(App):
         which aborts any stream still in flight.
         """
         names, match_count = self._match_names(self._filter)
-        options = [
-            Option(
-                f"⬆️ {name}" if name in self._upgradable
-                else (f"✅ {name}" if name in self._installed else name),
-                id=name,
-            )
-            for name in names
-        ]
         self._populate_generation += 1
         left = self.query_one("#left_panel", OptionList)
-        if len(options) > LAZY_THRESHOLD:
-            left.set_options(options[:LAZY_CHUNK])
+        if len(names) > LAZY_THRESHOLD:
+            left.set_options([self._make_option(n) for n in names[:LAZY_CHUNK]])
             left.highlighted = 0
             self.run_worker(
-                self._populate_options_lazy(options, self._populate_generation),
+                self._populate_options_lazy(names, self._populate_generation),
                 name="populate",
                 group="populate",
                 exclusive=True,
                 exit_on_error=False,
             )
         else:
+            options = [self._make_option(n) for n in names]
             left.set_options(options)
             if options:
                 left.highlighted = 0
@@ -665,28 +727,42 @@ class DnfseekApp(App):
                     )
                 else:
                     hint = f"{len(names)} matches"
+            elif self._cache_refreshing and not names:
+                hint = "Refreshing package lists..."
             self.query_one("#options_text", Static).update(hint)
 
+    def _make_option(self, name: str) -> Option:
+        """Build one OptionList entry with its installed/upgradable marker."""
+        if name in self._upgradable:
+            label = f"⬆️ {name}"
+        elif name in self._installed:
+            label = f"✅ {name}"
+        else:
+            label = name
+        return Option(label, id=name)
+
     async def _populate_options_lazy(
-        self, options: list[Option], generation: int
+        self, names: list[str], generation: int
     ) -> None:
         """Stream the full view into ``#left_panel`` in background chunks.
 
         The first ``LAZY_CHUNK`` was already set by ``_populate_options``;
-        this appends the rest ``LAZY_CHUNK`` at a time, pausing between chunks
-        so the screen paints. A stale ``generation`` (any newer
-        ``_populate_options`` — a keystroke filter, view switch, or cache
-        refresh) aborts the stream; that newer populate has already replaced
-        the list.
+        this builds and appends the rest ``LAZY_CHUNK`` at a time, yielding to
+        the event loop between chunks so input stays responsive. A stale
+        ``generation`` (any newer ``_populate_options`` — a keystroke filter,
+        view switch, or cache refresh) aborts the stream; that newer populate
+        has already replaced the list.
         """
         left = self.query_one("#left_panel", OptionList)
-        for start in range(LAZY_CHUNK, len(options), LAZY_CHUNK):
+        for start in range(LAZY_CHUNK, len(names), LAZY_CHUNK):
             if generation != self._populate_generation:
                 return
             await asyncio.sleep(LAZY_PAUSE)
             if generation != self._populate_generation:
                 return
-            left.add_options(options[start:start + LAZY_CHUNK])
+            left.add_options(
+                [self._make_option(n) for n in names[start:start + LAZY_CHUNK]]
+            )
 
     async def search_all(self) -> None:
         """Command-palette "Search all" — installed | available."""
@@ -719,8 +795,15 @@ class DnfseekApp(App):
         )
 
     async def _show_packages(self, mode: str) -> None:
-        """Ensure cache freshness, set the view's names, reset the filter, render."""
-        await self._ensure_cache()
+        """Render the view from cached data immediately; refresh in background.
+
+        A stale (or missing) cache no longer blocks the first render: whatever
+        is on disk is shown right away, and ``update_cache`` runs in its own
+        ``"cache"`` worker, re-rendering when it finishes.
+        """
+        self._ensure_cache_loaded()
+        if self._cache_is_stale():
+            self._start_cache_refresh()
         self._rebuild_view_names(mode)
         self._filter = ""
         self.query_one("#input", Input).value = ""
@@ -804,14 +887,9 @@ class DnfseekApp(App):
         into a dnf action's streaming log (the action's completion path
         re-renders the panel when it ends).
         """
-        process = await asyncio.create_subprocess_exec(
-            "dnf", "info", name,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        stdout, _ = await process.communicate()
+        returncode, stdout, _ = await self._communicate("dnf", "info", name)
         self._pending_fetches.discard(name)
-        if process.returncode != 0:
+        if returncode != 0:
             return
         lines = [
             line.strip()
@@ -957,13 +1035,10 @@ class DnfseekApp(App):
 
     async def _fetch_deps(self, name: str) -> None:
         """Fetch and cache a package's requirements (unprivileged repoquery)."""
-        process = await asyncio.create_subprocess_exec(
-            "dnf", "repoquery", "--requires", name,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+        returncode, stdout, _ = await self._communicate(
+            "dnf", "repoquery", "--requires", name
         )
-        stdout, _ = await process.communicate()
-        if process.returncode != 0:
+        if returncode != 0:
             self._show_panel(f"Could not fetch dependencies for {name}")
             self.notify(f"Could not fetch dependencies for {name}", severity="error")
             return
@@ -1240,11 +1315,7 @@ class DnfseekApp(App):
         ``(returncode, stderr_bytes)``; ``returncode or 0`` coerces the ``None``
         that ``create_subprocess_exec`` can leave behind before wait().
         """
-        process = await asyncio.create_subprocess_exec(
-            "sudo", "-n", *args,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
+        process = await self._spawn("sudo", "-n", *args)
         self._txn_phase = None
         self._txn_done = 0
         self._txn_total = None
@@ -1262,9 +1333,16 @@ class DnfseekApp(App):
             return b"".join(chunks)
 
         stderr_task = asyncio.create_task(drain(process.stderr))
-        await drain(process.stdout)
-        stderr = await stderr_task
-        await process.wait()
+        try:
+            await drain(process.stdout)
+            stderr = await stderr_task
+            await process.wait()
+        except asyncio.CancelledError:
+            stderr_task.cancel()
+            self._terminate(process)
+            raise
+        finally:
+            self._procs.discard(process)
         return process.returncode or 0, stderr
 
     async def _keepalive_sudo(self) -> None:
@@ -1291,13 +1369,8 @@ class DnfseekApp(App):
                     severity="warning",
                 )
                 return
-            process = await asyncio.create_subprocess_exec(
-                "sudo", "-n", "-v",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            await process.communicate()
-            if process.returncode != 0:
+            returncode, _, _ = await self._communicate("sudo", "-n", "-v")
+            if returncode != 0:
                 self.notify(
                     "Sudo session expired — please restart dnfseek",
                     severity="error",
@@ -1435,6 +1508,20 @@ class DnfseekApp(App):
         self.query_one("#options_text", Static).update(DEFAULT_HINT)
         self._hide_progress_widgets()
 
+    async def action_quit(self) -> None:
+        """Quit immediately, cancelling workers and killing child processes.
+
+        Prevents an in-flight dnf/sudo child (cache refresh, info fetch, or
+        keepalive) from keeping the app/terminal busy after ctrl+c.
+        """
+        self.workers.cancel_all()
+        self._terminate_processes()
+        self.exit()
+
+    def on_unmount(self) -> None:
+        """Safety net: make sure no tracked child outlives the TUI."""
+        self._terminate_processes()
+
 
 def main() -> None:
     """Entry point — authenticate, run the TUI, print any exit result.
@@ -1448,8 +1535,15 @@ def main() -> None:
     import subprocess
     import sys
 
-    if subprocess.run(["sudo", "-v"]).returncode != 0:
-        raise SystemExit("Authentication failed - dnfseek requires sudo access")
+    # Fast path: reuse a still-valid sudo timestamp without a PAM round-trip;
+    # only fall back to the interactive prompt when it has expired.
+    if subprocess.run(
+        ["sudo", "-n", "-v"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    ).returncode != 0:
+        if subprocess.run(["sudo", "-v"]).returncode != 0:
+            raise SystemExit(
+                "Authentication failed - dnfseek requires sudo access"
+            )
     app = DnfseekApp()
     result = app.run()
     if result is not None:

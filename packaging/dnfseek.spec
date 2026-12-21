@@ -14,7 +14,7 @@
 # submits it to Copr. See packaging/README.md for the one-time setup.
 
 Name:           dnfseek
-Version:        0.1.12
+Version:        0.1.13
 Release:        1%{?dist}
 Summary:        A TUI package browser for Fedora, built with Textual
 
@@ -69,6 +69,9 @@ install -Dpm 0755 dist/dnfseek %{buildroot}%{_bindir}/%{name}
 %{_bindir}/%{name}
 
 %changelog
+* Mon Dec 21 2026 Samuel Horry <211251918+Sam-Horry@users.noreply.github.com> - 0.1.13-1
+- Improved app performance, including cleaner startup and shutdown, fixes package list on startup and more.
+
 * Sun Nov 29 2026 Samuel Horry <211251918+Sam-Horry@users.noreply.github.com> - 0.1.12-1
 - Rebuild for Fedora 45
 

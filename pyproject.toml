@@ -1,6 +1,6 @@
 [project]
 name = "dnfseek"
-version = "0.1.12"
+version = "0.1.13"
 description = "A TUI package browser for Fedora, built with Textual"
 readme = "README.md"
 license = "MIT"

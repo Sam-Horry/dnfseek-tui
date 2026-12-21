@@ -16,6 +16,7 @@ elsewhere) the next privileged action exits the app for a fresh ``sudo -v``.
 """
 
 import asyncio
+import codecs
 import heapq
 import os
 import re
@@ -23,7 +24,7 @@ import tempfile
 import time
 from pathlib import Path
 from statistics import mode
-from typing import Iterable
+from typing import Any, Iterable
 
 from rapidfuzz import process
 from rapidfuzz.distance import Indel
@@ -119,6 +120,10 @@ _PROGRESS_SUMMARY_RE = re.compile(
     r"^\s*(Installing|Reinstalling|Upgrading|Replacing|Removing|Downgrading):"
     r"\s*(\d+)\s+packages?\s*$"
 )
+# dnf5 progress bars use bare '\r' carriage returns in addition to newlines.
+_LINE_SPLIT_RE = re.compile(r"\r\n|\r|\n")
+# Minimum seconds between progress-bar repaints while dnf output streams in.
+PROGRESS_REFRESH_INTERVAL = 0.1
 
 
 class PackageList(OptionList):
@@ -248,6 +253,10 @@ class DnfseekApp(App):
         self._txn_total: int | None = None
         self._dl_done = 0
         self._dl_total: int | None = None
+        # Monotonic timestamp of the last progress-bar repaint (throttled).
+        self._last_progress_update = 0.0
+        # Cached widget lookups (iterating/streaming output calls these often).
+        self._widget_cache: dict[str, Any] = {}
         # True when dnf printed its "Nothing to do." no-op line during the
         # current ``_sudo_once`` (dnf5 exits 0 for no-ops; see ``_run_dnf``).
         self._dnf_noop = False
@@ -286,6 +295,14 @@ class DnfseekApp(App):
             # Scrollable info/deps/output log (wraps dnf5's wide tables).
             yield RichLog(id="right_panel", wrap=True, markup=False, max_lines=2000)
         yield Footer()
+
+    def _widget(self, selector: str, cls: type[Any]) -> Any:
+        """Cached ``query_one`` for widgets that live for the app's lifetime."""
+        widget = self._widget_cache.get(selector)
+        if widget is None:
+            widget = self.query_one(selector, cls)
+            self._widget_cache[selector] = widget
+        return widget
 
     def on_mount(self) -> None:
         """Boot straight into "Search all" so the list is never blank."""
@@ -465,12 +482,14 @@ class DnfseekApp(App):
                 names.append(token)
         return names
 
-    async def _write_cache(self, path: Path, names: list[str]) -> None:
-        """Atomically write the cache file: mkstemp → os.replace.
+    @staticmethod
+    def _write_cache_sync(path: Path, names: list[str]) -> None:
+        """Atomically write the cache file: mkstemp → os.replace (blocking).
 
         Writing to a temp file in ``CACHE_DIR`` and renaming avoids a
         half-written cache being read by a concurrent ``_load_cache``.
         """
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=CACHE_DIR)
         try:
             with os.fdopen(fd, "w") as f:
@@ -478,7 +497,14 @@ class DnfseekApp(App):
                 f.write("\n")
             os.replace(tmp, path)
         except OSError:
-            os.unlink(tmp)
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+    async def _write_cache(self, path: Path, names: list[str]) -> None:
+        """Write the cache file off the event loop (see ``_write_cache_sync``)."""
+        await asyncio.to_thread(self._write_cache_sync, path, names)
 
     def _load_cache(self) -> None:
         """Read any existing cache files into the in-memory sets (instant)."""
@@ -699,7 +725,7 @@ class DnfseekApp(App):
         """
         names, match_count = self._match_names(self._filter)
         self._populate_generation += 1
-        left = self.query_one("#left_panel", OptionList)
+        left = self._widget("#left_panel", OptionList)
         if len(names) > LAZY_THRESHOLD:
             left.set_options([self._make_option(n) for n in names[:LAZY_CHUNK]])
             left.highlighted = 0
@@ -729,7 +755,7 @@ class DnfseekApp(App):
                     hint = f"{len(names)} matches"
             elif self._cache_refreshing and not names:
                 hint = "Refreshing package lists..."
-            self.query_one("#options_text", Static).update(hint)
+            self._widget("#options_text", Static).update(hint)
 
     def _make_option(self, name: str) -> Option:
         """Build one OptionList entry with its installed/upgradable marker."""
@@ -753,7 +779,7 @@ class DnfseekApp(App):
         view switch, or cache refresh) aborts the stream; that newer populate
         has already replaced the list.
         """
-        left = self.query_one("#left_panel", OptionList)
+        left = self._widget("#left_panel", OptionList)
         for start in range(LAZY_CHUNK, len(names), LAZY_CHUNK):
             if generation != self._populate_generation:
                 return
@@ -806,7 +832,7 @@ class DnfseekApp(App):
             self._start_cache_refresh()
         self._rebuild_view_names(mode)
         self._filter = ""
-        self.query_one("#input", Input).value = ""
+        self._widget("#input", Input).value = ""
         self._populate_options()
 
     def on_input_changed(self, event: Input.Changed) -> None:
@@ -828,7 +854,7 @@ class DnfseekApp(App):
 
     def _selected_package(self) -> str | None:
         """Return the highlighted package's id (its ``name.arch``), or None."""
-        option = self.query_one("#left_panel", OptionList).highlighted_option
+        option = self._widget("#left_panel", OptionList).highlighted_option
         return option.id if option is not None else None
 
     def _format_info(self, name: str, content: str) -> str:
@@ -887,8 +913,10 @@ class DnfseekApp(App):
         into a dnf action's streaming log (the action's completion path
         re-renders the panel when it ends).
         """
-        returncode, stdout, _ = await self._communicate("dnf", "info", name)
-        self._pending_fetches.discard(name)
+        try:
+            returncode, stdout, _ = await self._communicate("dnf", "info", name)
+        finally:
+            self._pending_fetches.discard(name)
         if returncode != 0:
             return
         lines = [
@@ -1067,12 +1095,37 @@ class DnfseekApp(App):
                 exit_on_error=False,
             )
 
+    def _start_cache_sync(
+        self,
+        *,
+        installed: bool = False,
+        available: bool = False,
+        upgradable: bool = False,
+    ) -> None:
+        """Persist only the cache files whose in-memory sets changed."""
+        if not (installed or available or upgradable):
+            return
+        self.run_worker(
+            self._sync_cache_files(
+                installed=installed,
+                available=available,
+                upgradable=upgradable,
+            ),
+            name="cache-sync",
+            group="cache",
+            exclusive=True,
+            exit_on_error=False,
+        )
+
     def _mark_installed(self, name: str) -> None:
         """Move ``name`` from available→installed, drop stale caches, persist.
 
         Also drops the entry from ``_upgradable`` (a just-installed package is
-        current by definition) and re-syncs all three disk caches in a worker.
+        current by definition) and rewrites only the cache files that changed.
         """
+        installed_changed = name not in self._installed
+        available_changed = name in self._available
+        upgradable_changed = name in self._upgradable
         self._installed.add(name)
         self._available.discard(name)
         self._upgradable.discard(name)
@@ -1080,16 +1133,17 @@ class DnfseekApp(App):
         self._deps_cache.pop(name, None)
         self._rebuild_view_names(self._view_mode)
         self._populate_options()
-        self.run_worker(
-            self._sync_cache_files(),
-            name="cache-sync",
-            group="cache",
-            exclusive=True,
-            exit_on_error=False,
+        self._start_cache_sync(
+            installed=installed_changed,
+            available=available_changed,
+            upgradable=upgradable_changed,
         )
 
     def _mark_removed(self, name: str) -> None:
         """Move ``name`` from installed→available; mirror ``_mark_installed``."""
+        installed_changed = name in self._installed
+        available_changed = name not in self._available
+        upgradable_changed = name in self._upgradable
         self._installed.discard(name)
         self._available.add(name)
         self._upgradable.discard(name)
@@ -1097,33 +1151,26 @@ class DnfseekApp(App):
         self._deps_cache.pop(name, None)
         self._rebuild_view_names(self._view_mode)
         self._populate_options()
-        self.run_worker(
-            self._sync_cache_files(),
-            name="cache-sync",
-            group="cache",
-            exclusive=True,
-            exit_on_error=False,
+        self._start_cache_sync(
+            installed=installed_changed,
+            available=available_changed,
+            upgradable=upgradable_changed,
         )
 
     def _mark_upgraded(self, name: str) -> None:
         """Drop ``name`` from ``_upgradable`` and invalidate its cached info.
 
         The package stays installed, so installed/available sets are
-        untouched; the disk caches are re-synced to keep the upgradable file
-        consistent (mirrors ``_mark_installed``).
+        untouched; only the upgradable cache file needs rewriting (and only
+        when the set actually changed).
         """
+        upgradable_changed = name in self._upgradable
         self._upgradable.discard(name)
         self._info_cache.pop(name, None)
         self._deps_cache.pop(name, None)
         self._rebuild_view_names(self._view_mode)
         self._populate_options()
-        self.run_worker(
-            self._sync_cache_files(),
-            name="cache-sync",
-            group="cache",
-            exclusive=True,
-            exit_on_error=False,
-        )
+        self._start_cache_sync(upgradable=upgradable_changed)
 
     async def _sync_after_upgrade_all(self) -> None:
         """Post-upgrade-all state sync (the ⬆️-markers-stay-stale bug fix).
@@ -1161,13 +1208,29 @@ class DnfseekApp(App):
             )
         await self._write_cache(UPGRADABLE_CACHE, remaining_names)
 
-    async def _sync_cache_files(self) -> None:
-        """Rewrite all three cache files from the current in-memory sets."""
-        await asyncio.gather(
-            self._write_cache(INSTALLED_CACHE, sorted(self._installed)),
-            self._write_cache(AVAILABLE_CACHE, sorted(self._available)),
-            self._write_cache(UPGRADABLE_CACHE, sorted(self._upgradable)),
-        )
+    async def _sync_cache_files(
+        self,
+        *,
+        installed: bool = True,
+        available: bool = True,
+        upgradable: bool = True,
+    ) -> None:
+        """Rewrite the requested cache files from the in-memory sets."""
+        writes = []
+        if installed:
+            writes.append(
+                self._write_cache(INSTALLED_CACHE, sorted(self._installed))
+            )
+        if available:
+            writes.append(
+                self._write_cache(AVAILABLE_CACHE, sorted(self._available))
+            )
+        if upgradable:
+            writes.append(
+                self._write_cache(UPGRADABLE_CACHE, sorted(self._upgradable))
+            )
+        if writes:
+            await asyncio.gather(*writes)
 
     def _start_upgrade(self) -> None:
         """Shared body of upgrade_all / action_upgrade_all.
@@ -1322,14 +1385,30 @@ class DnfseekApp(App):
         self._dl_done = 0
         self._dl_total = None
         self._dnf_noop = False
+        self._last_progress_update = 0.0
 
         async def drain(stream) -> bytes:
             chunks: list[bytes] = []
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            pending = ""
+
+            def feed(text: str) -> None:
+                nonlocal pending
+                pending += text
+                parts = _LINE_SPLIT_RE.split(pending)
+                pending = parts.pop()
+                for part in parts:
+                    line = part.strip()
+                    if line:
+                        self._handle_stream_line(line)
+
             async for chunk in stream:
                 chunks.append(chunk)
-                for line in chunk.decode(errors="replace").replace("\r", "\n").splitlines():
-                    if line.strip():
-                        self._handle_stream_line(line.strip())
+                feed(decoder.decode(chunk))
+            feed(decoder.decode(b"", final=True))
+            trailing = pending.strip()
+            if trailing:
+                self._handle_stream_line(trailing)
             return b"".join(chunks)
 
         stderr_task = asyncio.create_task(drain(process.stderr))
@@ -1390,8 +1469,11 @@ class DnfseekApp(App):
             return self._dl_done, self._dl_total
         return None, None
 
-    def _parse_progress_line(self, line: str) -> None:
+    def _parse_progress_line(self, line: str) -> bool:
         """Update transaction progress state from one streamed dnf line.
+
+        Returns True only when the parsed progress state actually changed
+        (lets ``_handle_stream_line`` skip redundant UI repaints).
 
         See the ``_PROGRESS_*`` constants for the formats (verified against a
         real dnf5 5.4.5 capture). stdout and stderr arrive interleaved from
@@ -1401,44 +1483,70 @@ class DnfseekApp(App):
         counts only — the run counter's ``M`` includes housekeeping steps, so
         it must never seed the transaction total.
         """
+        before = (
+            self._txn_phase,
+            self._txn_done,
+            self._txn_total,
+            self._dl_done,
+            self._dl_total,
+        )
         if line == "Running transaction":
             self._txn_phase = "transaction"
-            return
-        if line == "Complete!":
+        elif line == "Complete!":
             if self._txn_total is not None:
                 self._txn_done = self._txn_total
-            return
-        item = _PROGRESS_ITEM_RE.match(line)
-        if item is not None:
-            current, total, token = int(item[1]), int(item[2]), item[3]
-            if token in _PROGRESS_VERBS:
-                self._txn_phase = "transaction"
-                self._txn_done += 1
-            elif self._txn_phase != "transaction":
-                self._txn_phase = "download"
-                self._dl_done, self._dl_total = current, total
-            return
-        summary = _PROGRESS_SUMMARY_RE.match(line)
-        if summary is not None:
-            self._txn_total = (self._txn_total or 0) + int(summary[2])
+        else:
+            item = _PROGRESS_ITEM_RE.match(line)
+            if item is not None:
+                current, total, token = int(item[1]), int(item[2]), item[3]
+                if token in _PROGRESS_VERBS:
+                    self._txn_phase = "transaction"
+                    self._txn_done += 1
+                elif self._txn_phase != "transaction":
+                    self._txn_phase = "download"
+                    self._dl_done, self._dl_total = current, total
+            else:
+                summary = _PROGRESS_SUMMARY_RE.match(line)
+                if summary is not None:
+                    self._txn_total = (self._txn_total or 0) + int(summary[2])
+        return before != (
+            self._txn_phase,
+            self._txn_done,
+            self._txn_total,
+            self._dl_done,
+            self._dl_total,
+        )
 
     def _handle_stream_line(self, line: str) -> None:
         """Per-line sink for ``_sudo_once`` streams.
 
         Appends the line to the ``#right_panel`` log, flags dnf5's
         ``Nothing to do.`` no-op (which exits 0), and feeds the transaction
-        progress parser.
+        progress parser. Progress UI repaints are throttled to
+        ``PROGRESS_REFRESH_INTERVAL`` (and skipped when state didn't change).
         """
-        self.query_one("#right_panel", RichLog).write(line)
+        self._widget("#right_panel", RichLog).write(line)
         if line == "Nothing to do.":
             self._dnf_noop = True
-        self._parse_progress_line(line)
-        self._update_progress_ui()
+        if self._parse_progress_line(line):
+            now = time.monotonic()
+            if (
+                line == "Complete!"
+                or now - self._last_progress_update >= PROGRESS_REFRESH_INTERVAL
+            ):
+                self._last_progress_update = now
+                self._update_progress_ui()
 
     def _hide_progress_widgets(self) -> None:
         """Re-hide the ``#options`` progress cluster (done | bar | total)."""
-        for widget_id in ("#progress_count", "#progress_bar", "#progress_total"):
-            self.query_one(widget_id).add_class("hidden")
+        for widget_id, cls in (
+            ("#progress_count", Static),
+            ("#progress_bar", ProgressBar),
+            ("#progress_total", Static),
+        ):
+            widget = self._widget(widget_id, cls)
+            if not widget.has_class("hidden"):
+                widget.add_class("hidden")
 
     def _update_progress_ui(self) -> None:
         """Un-hide and refresh the ``#options`` progress cluster.
@@ -1452,19 +1560,26 @@ class DnfseekApp(App):
         done, total = self._progress()
         if done is None:
             return
-        count = self.query_one("#progress_count", Static)
-        bar = self.query_one("#progress_bar", ProgressBar)
-        total_label = self.query_one("#progress_total", Static)
+        count = self._widget("#progress_count", Static)
+        bar = self._widget("#progress_bar", ProgressBar)
+        total_label = self._widget("#progress_total", Static)
         for widget in (count, bar, total_label):
-            widget.remove_class("hidden")
-        self.query_one("#spinner", LoadingIndicator).add_class("hidden")
+            if widget.has_class("hidden"):
+                widget.remove_class("hidden")
+        spinner = self._widget("#spinner", LoadingIndicator)
+        if not spinner.has_class("hidden"):
+            spinner.add_class("hidden")
         if total:
-            bar.total = total
-            bar.progress = min(done, total)
-            count.update(str(min(done, total)))
+            shown = min(done, total)
+            if bar.total != total:
+                bar.total = total
+            if bar.progress != shown:
+                bar.progress = shown
+            count.update(str(shown))
             total_label.update(str(total))
         else:
-            bar.total = None  # indeterminate animated bar
+            if bar.total is not None:
+                bar.total = None  # indeterminate animated bar
             count.update("")
             total_label.update("")
 
@@ -1486,7 +1601,7 @@ class DnfseekApp(App):
 
     def _show_panel(self, text: str) -> None:
         """Replace the ``#right_panel`` log content (RichLog: clear + write)."""
-        log = self.query_one("#right_panel", RichLog)
+        log = self._widget("#right_panel", RichLog)
         log.clear()
         log.write(text)
 
@@ -1497,15 +1612,15 @@ class DnfseekApp(App):
         doesn't clobber the action message.
         """
         self._status_active = True
-        self.query_one("#spinner", LoadingIndicator).remove_class("hidden")
-        self.query_one("#options_text", Static).update(message)
+        self._widget("#spinner", LoadingIndicator).remove_class("hidden")
+        self._widget("#options_text", Static).update(message)
         self._hide_progress_widgets()
 
     def _hide_status(self) -> None:
         """Re-hide ``#spinner`` and restore ``#options_text`` to ``DEFAULT_HINT``."""
         self._status_active = False
-        self.query_one("#spinner", LoadingIndicator).add_class("hidden")
-        self.query_one("#options_text", Static).update(DEFAULT_HINT)
+        self._widget("#spinner", LoadingIndicator).add_class("hidden")
+        self._widget("#options_text", Static).update(DEFAULT_HINT)
         self._hide_progress_widgets()
 
     async def action_quit(self) -> None:

@@ -75,11 +75,122 @@ Horizontal {
     height: 1fr;
     background: $panel;
     border: solid $border-blurred;
-    padding: 1 2;
+    padding: 0 1;
     /*margin: 0 0 1 0;*/
 }
 #right_panel:focus-within {
     border: solid $border;
+}
+
+#right_tabs {
+    height: 1fr;
+}
+
+#right_tabs > ContentSwitcher {
+    height: 1fr;
+}
+
+#right_tabs TabPane {
+    height: 1fr;
+    padding: 0;
+}
+
+#right_panel RichLog {
+    height: 1fr;
+    background: $panel;
+    padding: 0 1;
+}
+
+/* Modal dialogs (transaction preview, history, repositories, provides). */
+ConfirmScreen, HistoryScreen, RepoScreen, ProvidesScreen {
+    align: center middle;
+    background: $background 60%;
+}
+
+#confirm_dialog, #history_dialog, #repo_dialog, #provides_dialog {
+    background: $surface;
+    border: solid $border-blurred;
+    padding: 1 2;
+}
+
+#confirm_dialog:focus-within, #history_dialog:focus-within,
+#repo_dialog:focus-within, #provides_dialog:focus-within {
+    border: solid $border;
+}
+
+#confirm_dialog {
+    width: 80%;
+    max-width: 120;
+    height: 75%;
+}
+
+#confirm_title, #history_title, #repo_title, #provides_title {
+    text-style: bold;
+    margin-bottom: 1;
+}
+
+#confirm_body {
+    height: 1fr;
+    background: $surface;
+}
+
+#confirm_hint, #history_hint, #repo_hint, #provides_hint {
+    text-style: dim;
+    margin-top: 1;
+}
+
+#history_dialog {
+    width: 92%;
+    height: 85%;
+}
+
+#history_body {
+    height: 1fr;
+}
+
+#history_list {
+    width: 46%;
+    background: $panel;
+    border: solid $border-blurred;
+}
+
+#history_detail {
+    width: 1fr;
+    background: $panel;
+    margin-left: 1;
+    padding: 0 1;
+}
+
+#repo_dialog {
+    width: 75%;
+    height: 75%;
+}
+
+#repo_list {
+    height: 1fr;
+    background: $panel;
+    border: solid $border-blurred;
+}
+
+#provides_dialog {
+    width: 75%;
+    height: 75%;
+}
+
+#provides_input {
+    background: $panel;
+    border: solid $border-blurred;
+}
+
+#provides_input:focus {
+    border: solid $border;
+}
+
+#provides_results {
+    height: 1fr;
+    background: $panel;
+    border: solid $border-blurred;
+    margin-top: 1;
 }
 
 /* Command palette (ctrl+p): a centered panel with side margins, drawn over the

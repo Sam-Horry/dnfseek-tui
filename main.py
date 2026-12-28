@@ -18,13 +18,16 @@ elsewhere) the next privileged action exits the app for a fresh ``sudo -v``.
 import asyncio
 import codecs
 import heapq
+import json
 import os
 import re
+import shutil
 import tempfile
 import time
 from pathlib import Path
 from statistics import mode
 from typing import Any, Iterable
+from urllib.parse import quote
 
 from rapidfuzz import process
 from rapidfuzz.distance import Indel
@@ -33,7 +36,7 @@ from textual.app import App, ComposeResult, SystemCommand
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.geometry import Size
-from textual.screen import Screen
+from textual.screen import ModalScreen, Screen
 from textual.theme import Theme
 from textual.timer import Timer
 from textual.widgets import (
@@ -45,6 +48,8 @@ from textual.widgets import (
     LoadingIndicator,
     RichLog,
     ProgressBar,
+    TabbedContent,
+    TabPane,
 )
 # ``Option`` is NOT exported from ``textual.widgets`` in textual 8.2.8, so it
 # must be imported from the private ``_option_list`` module. Used to build the
@@ -58,7 +63,20 @@ CACHE_DIR = Path.home() / ".cache" / "dnfseek"
 INSTALLED_CACHE = CACHE_DIR / "installed"
 AVAILABLE_CACHE = CACHE_DIR / "available"
 UPGRADABLE_CACHE = CACHE_DIR / "upgradable"
+DETAILS_CACHE_DIR = CACHE_DIR / "details"
+SUMMARIES_CACHE = CACHE_DIR / "summaries"
 CACHE_MAX_AGE = 24 * 60 * 60  # 24h, the same freshness threshold as the bash original.
+DETAIL_CACHE_MAX_AGE = 24 * 60 * 60
+SUMMARIES_CACHE_MAX_AGE = 24 * 60 * 60
+
+# Right-panel tab wiring: detail kind -> (pane id, RichLog id, cache attribute).
+TAB_PANES = {
+    "info": ("tab-info", "info_log", "_info_cache"),
+    "deps": ("tab-deps", "deps_log", "_deps_cache"),
+    "files": ("tab-files", "files_log", "_files_cache"),
+    "changelog": ("tab-changelog", "changelog_log", "_changelog_cache"),
+}
+PANE_TO_KIND = {pane_id: kind for kind, (pane_id, _, _) in TAB_PANES.items()}
 
 # Persisted selection from the command-palette Theme command; ignored if
 # ``TEXTUAL_THEME`` is set in the environment (see ``_load_saved_theme``).
@@ -173,6 +191,431 @@ class DnfseekInput(Input, inherit_bindings=False):
     ]
 
 
+class ConfirmScreen(ModalScreen[bool]):
+    """Modal transaction preview with explicit y/Enter confirm and n/Esc cancel."""
+
+    BINDINGS = [
+        Binding("y,enter", "confirm", "Confirm", show=False),
+        Binding("n,escape", "cancel", "Cancel", show=False),
+    ]
+
+    def __init__(self, title: str, body: str) -> None:
+        super().__init__()
+        self._title = title
+        self._body = body
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="confirm_dialog"):
+            yield Static(self._title, id="confirm_title")
+            yield RichLog(id="confirm_body", wrap=True, markup=False, max_lines=5000)
+            yield Static("y / Enter: continue    n / Esc: cancel", id="confirm_hint")
+
+    def on_mount(self) -> None:
+        self.query_one("#confirm_body", RichLog).write(self._body)
+
+    def action_confirm(self) -> None:
+        self.dismiss(True)
+
+    def action_cancel(self) -> None:
+        self.dismiss(False)
+
+
+class HistoryScreen(ModalScreen[tuple[str, str] | None]):
+    """Recent dnf transactions with details and an undo action.
+
+    Dismisses with ``("undo", transaction_id)`` when the user asks to undo the
+    highlighted transaction; the app then runs the normal preview/confirm flow.
+    """
+
+    BINDINGS = [
+        Binding("escape", "close", "Close", show=False),
+        Binding("u", "undo", "Undo selected", show=False),
+        Binding("r", "reload", "Reload", show=False),
+    ]
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._detail_cache: dict[str, str] = {}
+        self._selected_id: str | None = None
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="history_dialog"):
+            yield Static("dnf Transaction History", id="history_title")
+            with Horizontal(id="history_body"):
+                yield OptionList(id="history_list", markup=False)
+                yield RichLog(id="history_detail", wrap=True, markup=False, max_lines=2000)
+            yield Static(
+                "Up/Down: details    u: undo selected    r: reload    Esc: close",
+                id="history_hint",
+            )
+
+    def on_mount(self) -> None:
+        self.query_one("#history_list", OptionList).focus()
+        self.run_worker(
+            self._load_list(),
+            name="history-list",
+            group="history-list",
+            exclusive=True,
+            exit_on_error=False,
+        )
+
+    async def _load_list(self) -> None:
+        detail = self.query_one("#history_detail", RichLog)
+        left = self.query_one("#history_list", OptionList)
+        detail.clear()
+        detail.write("Loading transaction history...")
+        returncode, stdout, stderr = await self.app._communicate(
+            "dnf", "-q", "history", "list", "--json"
+        )
+        if returncode != 0:
+            detail.clear()
+            detail.write(
+                stderr.decode(errors="replace").strip() or "Could not load history."
+            )
+            return
+        try:
+            entries = json.loads(stdout.decode(errors="replace"))
+        except ValueError:
+            detail.clear()
+            detail.write("Could not parse dnf history output.")
+            return
+        if not isinstance(entries, list):
+            entries = []
+        options = []
+        for entry in entries[:100]:
+            tx_id = str(entry.get("id", ""))
+            if not tx_id:
+                continue
+            actions = ", ".join(entry.get("actions") or [])
+            timestamp = entry.get("start_time") or 0
+            date = time.strftime("%Y-%m-%d %H:%M", time.localtime(timestamp))
+            command = (entry.get("command_line") or "").replace("\n", " ")
+            if len(command) > 42:
+                command = command[:41] + "…"
+            altered = entry.get("altered_count", 0)
+            status = entry.get("status", "")
+            label = (
+                f"#{tx_id:<4} {date}  {status:<6} {actions:<10} "
+                f"{altered:>4} pkgs  {command}"
+            )
+            options.append(Option(label, id=tx_id))
+        left.set_options(options)
+        if options:
+            left.highlighted = 0
+            assert options[0].id is not None
+            self._load_detail(options[0].id)
+        else:
+            detail.clear()
+            detail.write("No dnf transactions recorded.")
+
+    def on_option_list_option_highlighted(
+        self, event: OptionList.OptionHighlighted
+    ) -> None:
+        if event.option_id is not None:
+            self._load_detail(event.option_id)
+
+    def on_option_list_option_selected(
+        self, event: OptionList.OptionSelected
+    ) -> None:
+        event.stop()
+        if event.option_id is not None:
+            self._load_detail(event.option_id)
+
+    def _load_detail(self, tx_id: str) -> None:
+        self._selected_id = tx_id
+        detail = self.query_one("#history_detail", RichLog)
+        if tx_id in self._detail_cache:
+            detail.clear()
+            detail.write(self._detail_cache[tx_id])
+            return
+        detail.clear()
+        detail.write(f"Loading transaction #{tx_id}...")
+        self.run_worker(
+            self._fetch_detail(tx_id),
+            name=f"history-detail-{tx_id}",
+            group="history-detail",
+            exclusive=True,
+            exit_on_error=False,
+        )
+
+    async def _fetch_detail(self, tx_id: str) -> None:
+        returncode, stdout, stderr = await self.app._communicate(
+            "dnf", "-q", "history", "info", tx_id
+        )
+        if returncode != 0:
+            text = stderr.decode(errors="replace").strip() or "Could not load details."
+        else:
+            text = stdout.decode(errors="replace").strip() or "No details available."
+        self._detail_cache[tx_id] = text
+        if self._selected_id == tx_id:
+            detail = self.query_one("#history_detail", RichLog)
+            detail.clear()
+            detail.write(text)
+
+    def action_reload(self) -> None:
+        self._detail_cache.clear()
+        self.run_worker(
+            self._load_list(),
+            name="history-list",
+            group="history-list",
+            exclusive=True,
+            exit_on_error=False,
+        )
+
+    def action_undo(self) -> None:
+        if self._selected_id is not None:
+            self.dismiss(("undo", self._selected_id))
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+
+class RepoScreen(ModalScreen[str | None]):
+    """Repository browser: show packages from a repo, toggle enable/disable."""
+
+    BINDINGS = [
+        Binding("escape", "close", "Close", show=False),
+        Binding("t", "toggle", "Toggle enabled", show=False),
+        Binding("r", "reload", "Reload", show=False),
+    ]
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._repos: list[dict[str, Any]] = []
+        self._busy = False
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="repo_dialog"):
+            yield Static("Repositories", id="repo_title")
+            yield OptionList(id="repo_list", markup=False)
+            yield Static(
+                "Enter: show packages    t: toggle enabled/disabled    "
+                "r: reload    Esc: close",
+                id="repo_hint",
+            )
+
+    def on_mount(self) -> None:
+        self.query_one("#repo_list", OptionList).focus()
+        self.run_worker(
+            self._load_repos(),
+            name="repo-list",
+            group="repo-list",
+            exclusive=True,
+            exit_on_error=False,
+        )
+
+    async def _load_repos(self) -> None:
+        hint = self.query_one("#repo_hint", Static)
+        left = self.query_one("#repo_list", OptionList)
+        hint.update("Loading repositories...")
+        returncode, stdout, stderr = await self.app._communicate(
+            "dnf", "-q", "repolist", "--all", "--json"
+        )
+        if returncode != 0:
+            hint.update(
+                "Could not load repositories: "
+                + (stderr.decode(errors="replace").strip() or "unknown error")
+            )
+            return
+        try:
+            data = json.loads(stdout.decode(errors="replace"))
+        except ValueError:
+            hint.update("Could not parse repository list.")
+            return
+        if not isinstance(data, list):
+            data = []
+        data.sort(
+            key=lambda repo: (
+                not bool(repo.get("is_enabled")),
+                str(repo.get("name", "")).casefold(),
+            )
+        )
+        self._repos = [repo for repo in data if repo.get("id")]
+        options = [
+            Option(
+                f"{'✅' if repo.get('is_enabled') else '⬜'} "
+                f"{repo.get('name', '')}  [{repo.get('id')}]",
+                id=str(repo.get("id")),
+            )
+            for repo in self._repos
+        ]
+        left.set_options(options)
+        if options:
+            left.highlighted = 0
+        enabled = sum(1 for repo in self._repos if repo.get("is_enabled"))
+        hint.update(
+            f"{enabled} enabled / {len(self._repos)} total    "
+            "Enter: show packages    t: toggle enabled/disabled    "
+            "r: reload    Esc: close"
+        )
+
+    def _selected_repo(self) -> dict[str, Any] | None:
+        option = self.query_one("#repo_list", OptionList).highlighted_option
+        if option is None or option.id is None:
+            return None
+        for repo in self._repos:
+            if str(repo.get("id")) == option.id:
+                return repo
+        return None
+
+    def on_option_list_option_selected(
+        self, event: OptionList.OptionSelected
+    ) -> None:
+        event.stop()
+        if event.option_id is not None:
+            self.dismiss(event.option_id)
+
+    def action_toggle(self) -> None:
+        self.run_worker(
+            self._toggle_selected(),
+            name="repo-toggle",
+            group="repo-toggle",
+            exclusive=True,
+            exit_on_error=False,
+        )
+
+    async def _toggle_selected(self) -> None:
+        if self._busy:
+            return
+        repo = self._selected_repo()
+        if repo is None:
+            return
+        repo_id = str(repo.get("id"))
+        verb = "disable" if repo.get("is_enabled") else "enable"
+        self._busy = True
+        hint = self.query_one("#repo_hint", Static)
+        hint.update(f"{verb.title()}ing repository {repo_id}...")
+        try:
+            returncode, _, stderr = await self.app._communicate(
+                "sudo", "-n", "dnf", "config-manager", verb, repo_id
+            )
+        finally:
+            self._busy = False
+        if returncode != 0 and self.app._is_sudo_expired(stderr):
+            self.app._handle_sudo_expired()
+            self.dismiss(None)
+            return
+        if returncode != 0:
+            message = stderr.decode(errors="replace").strip().splitlines()
+            self.app.notify(
+                f"Failed to {verb} {repo_id}: "
+                + (message[-1] if message else f"error {returncode}"),
+                severity="error",
+            )
+            hint.update("Toggle failed — see notification.    r: reload    Esc: close")
+            return
+        self.app.notify(f"Repository {verb}d: {repo_id}", timeout=2)
+        self.app._start_cache_refresh(force=True)
+        await self._load_repos()
+
+    def action_reload(self) -> None:
+        self.run_worker(
+            self._load_repos(),
+            name="repo-list",
+            group="repo-list",
+            exclusive=True,
+            exit_on_error=False,
+        )
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+
+class ProvidesScreen(ModalScreen[str | None]):
+    """Search which package provides a file or capability (dnf whatprovides)."""
+
+    BINDINGS = [
+        Binding("escape", "close", "Close", show=False),
+    ]
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="provides_dialog"):
+            yield Static(
+                "Find package providing a file or command", id="provides_title"
+            )
+            yield Input(
+                placeholder="e.g. /usr/bin/bash or */ffmpeg",
+                id="provides_input",
+            )
+            yield OptionList(id="provides_results", markup=False)
+            yield Static(
+                "Enter: search / choose result    Esc: close",
+                id="provides_hint",
+            )
+
+    def on_mount(self) -> None:
+        self.query_one("#provides_input", Input).focus()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id != "provides_input":
+            return
+        query = event.value.strip()
+        if not query:
+            return
+        self.run_worker(
+            self._search(query),
+            name="provides-search",
+            group="provides-search",
+            exclusive=True,
+            exit_on_error=False,
+        )
+
+    async def _search(self, query: str) -> None:
+        hint = self.query_one("#provides_hint", Static)
+        results = self.query_one("#provides_results", OptionList)
+        hint.update(f"Searching for packages providing {query!r}...")
+        results.set_options([])
+        returncode, stdout, stderr = await self.app._communicate(
+            "dnf",
+            "-q",
+            "repoquery",
+            "--whatprovides",
+            query,
+            "--queryformat",
+            "%{name}.%{arch}\t%{summary}\n",
+        )
+        if returncode != 0:
+            hint.update(
+                "Search failed: "
+                + (stderr.decode(errors="replace").strip() or "unknown error")
+            )
+            return
+        options = []
+        seen: set[str] = set()
+        for raw in stdout.decode(errors="replace").splitlines():
+            line = raw.strip()
+            if not line or "\t" not in line:
+                continue
+            name, summary = line.split("\t", 1)
+            name = name.strip()
+            if not name or name in seen:
+                continue
+            seen.add(name)
+            options.append(Option(f"{name}  —  {summary.strip()}", id=name))
+            if len(options) >= 200:
+                break
+        results.set_options(options)
+        if options:
+            results.highlighted = 0
+            results.focus()
+            hint.update(
+                f"{len(options)} package(s) provide {query!r} — "
+                "Enter: show in package list    Esc: close"
+            )
+        else:
+            hint.update(f"No package provides {query!r}.    Esc: close")
+
+    def on_option_list_option_selected(
+        self, event: OptionList.OptionSelected
+    ) -> None:
+        event.stop()
+        if event.option_id is not None:
+            self.dismiss(event.option_id)
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+
 class DnfseekApp(App):
     """The whole dnfseek TUI: search/browse packages and run dnf actions.
 
@@ -181,7 +624,7 @@ class DnfseekApp(App):
         ``main.tcss`` sets ``display: none``) and ``#options_text``.
       * ``#input`` — client-side filter over the in-memory list.
       * ``#left_panel`` — this ``PackageList`` (virtualized OptionList).
-      * ``#right_panel`` — info/deps/output preview ``RichLog`` (scrollable).
+      * ``#right_panel`` — tabbed Info/Deps/Files/Changelog/Output logs.
     """
 
     CSS_PATH = "main.tcss"
@@ -203,6 +646,11 @@ class DnfseekApp(App):
         Binding("ctrl+g", "update_package", "Update", priority=True),
         Binding("ctrl+d", "deps", "Show dependencies", priority=True),
         Binding("ctrl+c", "quit", "Quit", priority=True),
+        Binding("f1", "select_tab('info')", "Info tab", show=False),
+        Binding("f2", "select_tab('deps')", "Deps tab", show=False),
+        Binding("f3", "select_tab('files')", "Files tab", show=False),
+        Binding("f4", "select_tab('changelog')", "Changelog tab", show=False),
+        Binding("f5", "select_tab('output')", "Output tab", show=False),
     ]
 
     def __init__(self) -> None:
@@ -214,14 +662,24 @@ class DnfseekApp(App):
         self._installed: set[str] = set()
         self._available: set[str] = set()
         self._upgradable: set[str] = set()
-        # Per-package in-memory caches of lazy-fetched dnf output.
+        # Per-package in-memory caches of lazy-fetched dnf output (one per tab).
         self._info_cache: dict[str, str] = {}
         self._deps_cache: dict[str, str] = {}
-        # Names with a fetch worker already in flight; prevents duplicate
-        # ``dnf info`` / deps spawns when the user re-selects quickly.
-        self._pending_fetches: set[str] = set()
-        # Currently-selected package (whose info is shown in ``#right_panel``).
+        self._files_cache: dict[str, str] = {}
+        self._changelog_cache: dict[str, str] = {}
+        self._detail_cache_loaded: set[str] = set()
+        # (package, tab kind) pairs with a fetch worker already in flight.
+        self._pending_fetches: set[tuple[str, str]] = set()
+        # Currently-selected package (whose details fill the right-panel tabs).
         self._active_package: str | None = None
+        # Repository package view ("repo" mode) state.
+        self._repo_packages: set[str] = set()
+        self._repo_view_id: str | None = None
+        # Description/summary search state and cached name.arch -> summary map.
+        self._description_search = False
+        self._summaries: dict[str, str] = {}
+        self._summary_cf: dict[str, str] = {}
+        self._summaries_loading = False
         # Names backing the current view (installed-only OR installed|available),
         # before the live ``#input`` filter is applied (see ``_populate_options``).
         self._view_names: list[str] = []
@@ -292,8 +750,28 @@ class DnfseekApp(App):
             with Vertical():
                 yield DnfseekInput(placeholder="Type Package Name", id="input")
                 yield PackageList(id="left_panel", markup=False)
-            # Scrollable info/deps/output log (wraps dnf5's wide tables).
-            yield RichLog(id="right_panel", wrap=True, markup=False, max_lines=2000)
+            with Vertical(id="right_panel"):
+                with TabbedContent(id="right_tabs", initial="tab-info"):
+                    with TabPane("Info", id="tab-info"):
+                        yield RichLog(
+                            id="info_log", wrap=True, markup=False, max_lines=2000
+                        )
+                    with TabPane("Deps", id="tab-deps"):
+                        yield RichLog(
+                            id="deps_log", wrap=True, markup=False, max_lines=2000
+                        )
+                    with TabPane("Files", id="tab-files"):
+                        yield RichLog(
+                            id="files_log", wrap=True, markup=False, max_lines=2000
+                        )
+                    with TabPane("Changelog", id="tab-changelog"):
+                        yield RichLog(
+                            id="changelog_log", wrap=True, markup=False, max_lines=2000
+                        )
+                    with TabPane("Output", id="tab-output"):
+                        yield RichLog(
+                            id="output_log", wrap=True, markup=False, max_lines=2000
+                        )
         yield Footer()
 
     def _widget(self, selector: str, cls: type[Any]) -> Any:
@@ -399,6 +877,37 @@ class DnfseekApp(App):
             "Show dependencies", "Show dependencies of the highlighted package",
             self.action_deps,
         )
+        yield SystemCommand(
+            "Toggle description search",
+            "Include package summaries/descriptions in the filter",
+            self.toggle_description_search,
+        )
+        yield SystemCommand(
+            "Package history / undo",
+            "Browse recent dnf transactions and undo one",
+            self.open_history,
+        )
+        yield SystemCommand(
+            "Manage repositories",
+            "List, enable/disable repositories, or show a repo's packages",
+            self.open_repos,
+        )
+        yield SystemCommand(
+            "Find package provider",
+            "Search which package provides a file or command (dnf provides)",
+            self.show_provider,
+        )
+        for label, kind in (
+            ("Show Info tab", "info"),
+            ("Show Dependencies tab", "deps"),
+            ("Show Files tab", "files"),
+            ("Show Changelog tab", "changelog"),
+            ("Show Output tab", "output"),
+        ):
+            yield SystemCommand(
+                label, f"Switch the right panel to the {kind} tab",
+                lambda kind=kind: self.action_select_tab(kind),
+            )
 
     async def _spawn(self, *args: str) -> asyncio.subprocess.Process:
         """Spawn a PIPEd subprocess and track it for shutdown/cancellation."""
@@ -483,18 +992,13 @@ class DnfseekApp(App):
         return names
 
     @staticmethod
-    def _write_cache_sync(path: Path, names: list[str]) -> None:
-        """Atomically write the cache file: mkstemp → os.replace (blocking).
-
-        Writing to a temp file in ``CACHE_DIR`` and renaming avoids a
-        half-written cache being read by a concurrent ``_load_cache``.
-        """
-        CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=CACHE_DIR)
+    def _atomic_write_text(path: Path, text: str) -> None:
+        """Atomically write ``text`` to ``path`` via mkstemp → os.replace."""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=path.parent)
         try:
             with os.fdopen(fd, "w") as f:
-                f.write("\n".join(names))
-                f.write("\n")
+                f.write(text)
             os.replace(tmp, path)
         except OSError:
             try:
@@ -502,9 +1006,107 @@ class DnfseekApp(App):
             except OSError:
                 pass
 
+    @classmethod
+    def _write_cache_sync(cls, path: Path, names: list[str]) -> None:
+        """Atomically write the cache file: mkstemp → os.replace (blocking)."""
+        cls._atomic_write_text(path, "\n".join(names) + "\n")
+
     async def _write_cache(self, path: Path, names: list[str]) -> None:
         """Write the cache file off the event loop (see ``_write_cache_sync``)."""
         await asyncio.to_thread(self._write_cache_sync, path, names)
+
+    # ---- per-package detail cache (info/deps/files/changelog) ------------
+    @staticmethod
+    def _detail_cache_path(name: str) -> Path:
+        return DETAILS_CACHE_DIR / (quote(name, safe="") + ".json")
+
+    def _load_detail_cache(self, name: str) -> None:
+        """Load a package's cached detail tabs from disk (best-effort)."""
+        if name in self._detail_cache_loaded:
+            return
+        self._detail_cache_loaded.add(name)
+        path = self._detail_cache_path(name)
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, ValueError):
+            return
+        if time.time() - float(data.get("timestamp", 0)) > DETAIL_CACHE_MAX_AGE:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+            return
+        for kind, (_, _, attr) in TAB_PANES.items():
+            value = data.get(kind)
+            if isinstance(value, str):
+                getattr(self, attr)[name] = value
+
+    async def _save_detail_cache(self, name: str) -> None:
+        """Persist a package's fetched detail tabs (off the event loop)."""
+        data: dict[str, Any] = {"timestamp": time.time()}
+        for kind, (_, _, attr) in TAB_PANES.items():
+            value = getattr(self, attr).get(name)
+            if value is not None:
+                data[kind] = value
+        path = self._detail_cache_path(name)
+        text = json.dumps(data)
+        await asyncio.to_thread(self._atomic_write_text, path, text)
+
+    def _invalidate_package_cache(self, name: str) -> None:
+        """Drop in-memory + on-disk cached details for one package."""
+        for _, _, attr in TAB_PANES.values():
+            getattr(self, attr).pop(name, None)
+        self._detail_cache_loaded.discard(name)
+        try:
+            self._detail_cache_path(name).unlink()
+        except OSError:
+            pass
+
+    async def _clear_all_detail_caches(self) -> None:
+        """Invalidate every package detail cache (e.g. after history undo)."""
+        for _, _, attr in TAB_PANES.values():
+            getattr(self, attr).clear()
+        self._detail_cache_loaded.clear()
+        await asyncio.to_thread(
+            shutil.rmtree, DETAILS_CACHE_DIR, ignore_errors=True
+        )
+
+    # ---- description/summary index cache ---------------------------------
+    def _set_summaries(self, summaries: dict[str, str]) -> None:
+        self._summaries = summaries
+        self._summary_cf = {
+            name.casefold(): summary.casefold()
+            for name, summary in summaries.items()
+        }
+
+    def _load_summaries_sync(self) -> None:
+        try:
+            text = SUMMARIES_CACHE.read_text()
+        except OSError:
+            return
+        summaries: dict[str, str] = {}
+        for line in text.splitlines():
+            if "\t" not in line:
+                continue
+            name, summary = line.split("\t", 1)
+            if name and summary:
+                summaries[name] = summary
+        self._set_summaries(summaries)
+
+    @staticmethod
+    def _write_summaries_sync(summaries: dict[str, str]) -> None:
+        text = "".join(
+            f"{name}\t{summary}\n" for name, summary in sorted(summaries.items())
+        )
+        DnfseekApp._atomic_write_text(SUMMARIES_CACHE, text)
+
+    @staticmethod
+    def _summaries_stale() -> bool:
+        try:
+            age = time.time() - SUMMARIES_CACHE.stat().st_mtime
+        except OSError:
+            return True
+        return age > SUMMARIES_CACHE_MAX_AGE
 
     def _load_cache(self) -> None:
         """Read any existing cache files into the in-memory sets (instant)."""
@@ -628,6 +1230,8 @@ class DnfseekApp(App):
             names = sorted(self._installed)
         elif mode == "upgradable":
             names = sorted(self._upgradable)
+        elif mode == "repo":
+            names = sorted(self._repo_packages)
         else:
             names = sorted(self._available | self._installed)
         self._view_names = names
@@ -654,18 +1258,25 @@ class DnfseekApp(App):
             return self._view_names, len(self._view_names)
         needle = query.casefold()
         names, candidates = self._view_names, self._view_cf
-        prefix, boundary, substring = [], [], []
+        prefix, boundary, substring, summary_matches = [], [], [], []
+        use_summaries = self._description_search and bool(self._summary_cf)
         for i, candidate in enumerate(candidates):
             pos = candidate.find(needle)
-            if pos < 0:
+            if pos >= 0:
+                if pos == 0:
+                    prefix.append(i)
+                elif not candidate[pos - 1].isalnum():
+                    boundary.append(i)
+                else:
+                    substring.append(i)
                 continue
-            if pos == 0:
-                prefix.append(i)
-            elif not candidate[pos - 1].isalnum():
-                boundary.append(i)
-            else:
-                substring.append(i)
-        match_count = len(prefix) + len(boundary) + len(substring)
+            if use_summaries:
+                summary = self._summary_cf.get(candidate)
+                if summary is not None and needle in summary:
+                    summary_matches.append(i)
+        match_count = (
+            len(prefix) + len(boundary) + len(substring) + len(summary_matches)
+        )
 
         def prefix_key(i: int) -> tuple[int, int, str]:
             rest = candidates[i][len(needle):]
@@ -681,6 +1292,10 @@ class DnfseekApp(App):
             if not tier or not budget:
                 continue
             take = heapq.nsmallest(budget, tier, key=key)
+            matched.extend(take)
+            budget -= len(take)
+        if budget and summary_matches:
+            take = heapq.nsmallest(budget, summary_matches, key=tier_key)
             matched.extend(take)
             budget -= len(take)
         if budget:
@@ -755,6 +1370,12 @@ class DnfseekApp(App):
                     hint = f"{len(names)} matches"
             elif self._cache_refreshing and not names:
                 hint = "Refreshing package lists..."
+            elif self._view_mode == "repo" and self._repo_view_id:
+                hint = f"Repo: {self._repo_view_id} — {len(names)} packages"
+            elif self._description_search and self._summaries_loading:
+                hint = "Building description index..."
+            elif self._description_search:
+                hint = DEFAULT_HINT + " (description search ON)"
             self._widget("#options_text", Static).update(hint)
 
     def _make_option(self, name: str) -> Option:
@@ -820,6 +1441,153 @@ class DnfseekApp(App):
             exit_on_error=False,
         )
 
+    def action_select_tab(self, kind: str) -> None:
+        """Switch right-panel tab (F1-F5 / command palette)."""
+        if kind == "output":
+            self._activate_tab("output")
+        else:
+            self._activate_tab(kind)
+            if self._active_package is not None:
+                self._ensure_package_tab(self._active_package, kind)
+
+    async def toggle_description_search(self) -> None:
+        """Toggle matching against cached package summaries/descriptions."""
+        self._description_search = not self._description_search
+        self.notify(
+            f"Description search {'enabled' if self._description_search else 'disabled'}",
+            timeout=2,
+        )
+        self._populate_options()
+        if self._description_search:
+            self.run_worker(
+                self._ensure_summaries(),
+                name="summaries",
+                group="summaries",
+                exclusive=True,
+                exit_on_error=False,
+            )
+
+    async def _ensure_summaries(self) -> None:
+        """Load the summary cache and (re)build it if missing/stale."""
+        if not self._summaries and SUMMARIES_CACHE.exists():
+            await asyncio.to_thread(self._load_summaries_sync)
+            if self._description_search:
+                self._populate_options()
+        if self._summaries and not self._summaries_stale():
+            return
+        self._summaries_loading = True
+        if self._description_search:
+            self._populate_options()
+        try:
+            query_format = "%{name}.%{arch}\t%{summary}\n"
+            results = await asyncio.gather(
+                self._communicate(
+                    "dnf", "-q", "repoquery", "--queryformat", query_format
+                ),
+                self._communicate(
+                    "dnf", "-q", "repoquery", "--installed",
+                    "--queryformat", query_format,
+                ),
+            )
+            merged: dict[str, str] = {}
+            for returncode, stdout, _ in results:
+                if returncode != 0:
+                    continue
+                for line in stdout.decode(errors="replace").splitlines():
+                    if "\t" not in line:
+                        continue
+                    name, summary = line.split("\t", 1)
+                    name = name.strip()
+                    summary = " ".join(summary.split())
+                    if name and summary:
+                        merged[name] = summary
+            if merged:
+                await asyncio.to_thread(self._write_summaries_sync, merged)
+                self._set_summaries(merged)
+            else:
+                self.notify(
+                    "Could not build description index", severity="error"
+                )
+        finally:
+            self._summaries_loading = False
+            if self._description_search:
+                self._populate_options()
+
+    def open_history(self) -> None:
+        """Command-palette entry: browse/undo recent dnf transactions."""
+        self.push_screen(HistoryScreen(), callback=self._on_history_result)
+
+    def _on_history_result(self, result: tuple[str, str] | None) -> None:
+        if result is None:
+            return
+        action, tx_id = result
+        if action == "undo":
+            self._queue_previewed_action(
+                ["dnf", "history", "undo", tx_id, "-y"],
+                success_msg=f"Undid transaction #{tx_id}",
+                installed="history",
+                title=f"Review undo of transaction #{tx_id}",
+            )
+
+    def open_repos(self) -> None:
+        """Command-palette entry: repository browser/manager."""
+        self.push_screen(RepoScreen(), callback=self._on_repo_selected)
+
+    def _on_repo_selected(self, repo_id: str | None) -> None:
+        if repo_id is None:
+            return
+        self.run_worker(
+            self._load_repo_packages(repo_id),
+            name=f"repo-{repo_id}",
+            group="repo",
+            exclusive=True,
+            exit_on_error=False,
+        )
+
+    async def _load_repo_packages(self, repo_id: str) -> None:
+        self._show_status(f"Loading packages from {repo_id}...")
+        try:
+            output = await self._dnf_list(
+                [
+                    "repoquery",
+                    f"--repo={repo_id}",
+                    "--queryformat",
+                    "%{name}.%{arch}\n",
+                ]
+            )
+        finally:
+            self._hide_status()
+        if output is None:
+            self.notify(
+                f"Could not list packages for repo {repo_id}", severity="error"
+            )
+            return
+        names = set(self._parse_repoquery_set(output))
+        self._repo_packages = names
+        self._repo_view_id = repo_id
+        self._rebuild_view_names("repo")
+        self._filter = ""
+        self._widget("#input", Input).value = ""
+        self._populate_options()
+        if not names:
+            self.notify(f"No packages found in repo {repo_id}", severity="warning")
+        else:
+            self.notify(f"{len(names)} packages in {repo_id}", timeout=2)
+
+    def show_provider(self) -> None:
+        """Command-palette entry: dnf provides / file-owner lookup."""
+        self.push_screen(ProvidesScreen(), callback=self._on_provider_selected)
+
+    def _on_provider_selected(self, name: str | None) -> None:
+        if name is None:
+            return
+        self._ensure_cache_loaded()
+        if name not in self._view_names:
+            self._rebuild_view_names("all")
+        self._filter = name
+        self._widget("#input", Input).value = name
+        self._populate_options()
+
     async def _show_packages(self, mode: str) -> None:
         """Render the view from cached data immediately; refresh in background.
 
@@ -862,82 +1630,320 @@ class DnfseekApp(App):
 
         The footer varies by installed state and gains a ⬆️ line when an
         upgrade is available. Keys are shown as ``^`` chords to match the
-        app-level ``ctrl+`` bindings (^y = ctrl+y install). (Footer will be
-        replaced by tab labels per PLAN.md.)
+        app-level ``ctrl+`` bindings (^y = ctrl+y install). Tab shortcuts
+        (F1-F5) are listed too.
         """
         if name in self._installed:
             actions = "^x Remove | ^e Reinstall | ^g Update | ^d Dependencies"
         else:
             actions = "^y Install | ^d Dependencies"
         suffix = "\n⬆️ Update available" if name in self._upgradable else ""
-        return f"{content}\n\n── Actions ──\n{actions}{suffix}"
+        tabs = "F1 Info | F2 Deps | F3 Files | F4 Changelog | F5 Output"
+        return f"{content}\n\n── Actions ──\n{actions}{suffix}\n{tabs}"
+
+    def _write_log(self, log_id: str, text: str) -> None:
+        """Replace one right-panel RichLog's content (clear + write)."""
+        log = self._widget(f"#{log_id}", RichLog)
+        log.clear()
+        log.write(text)
+
+    def _activate_tab(self, kind: str) -> None:
+        """Switch the right panel to a tab ("info"/"deps"/.../"output")."""
+        pane_id = "tab-output" if kind == "output" else TAB_PANES[kind][0]
+        tabs = self._widget("#right_tabs", TabbedContent)
+        if tabs.active != pane_id:
+            tabs.active = pane_id
+
+    def _current_tab_kind(self) -> str:
+        tabs = self._widget("#right_tabs", TabbedContent)
+        if tabs.active == "tab-output":
+            return "output"
+        return PANE_TO_KIND.get(tabs.active, "info")
+
+    def _render_tab(self, name: str, kind: str) -> bool:
+        """Render cached detail content for ``kind`` if available."""
+        cache = getattr(self, TAB_PANES[kind][2])
+        content = cache.get(name)
+        if content is None:
+            return False
+        log_id = TAB_PANES[kind][1]
+        text = self._format_info(name, content) if kind == "info" else content
+        self._write_log(log_id, text)
+        return True
+
+    @staticmethod
+    def _detail_placeholder(name: str, kind: str) -> str:
+        label = {
+            "info": "Info",
+            "deps": "Dependencies",
+            "files": "Files",
+            "changelog": "Changelog",
+        }[kind]
+        return f"{label} not loaded for {name} — open the {label} tab to fetch it."
+
+    def _clear_package_tabs(self, name: str) -> None:
+        """Refresh all detail tabs for ``name`` (cached content or placeholder)."""
+        for kind, (_, log_id, attr) in TAB_PANES.items():
+            if name in getattr(self, attr):
+                self._render_tab(name, kind)
+            else:
+                self._write_log(log_id, self._detail_placeholder(name, kind))
 
     def on_option_list_option_selected(
         self, event: OptionList.OptionSelected
     ) -> None:
-        """Show info for the selected package in ``#right_panel`` (lazy + cached).
-
-        Cache hit → instant render. In-flight fetch → no-op until the worker
-        resolves and updates the panel. Otherwise kick a worker via
-        ``_fetch_package_info`` and mark the name as pending.
-        """
+        """Show details for the selected package in the right-panel tabs."""
         name = event.option_id
         if name is None:
             return
         self._active_package = name
-        if name in self._info_cache:
-            if not self._status_active:
-                self._show_panel(self._format_info(name, self._info_cache[name]))
+        self._load_detail_cache(name)
+        kind = self._current_tab_kind()
+        if kind == "output":
+            kind = "info"
+            self._activate_tab("info")
+        self._clear_package_tabs(name)
+        self._ensure_package_tab(name, kind)
+
+    def on_tabbed_content_tab_activated(
+        self, event: TabbedContent.TabActivated
+    ) -> None:
+        """Lazily load a detail tab when the user switches to it."""
+        kind = PANE_TO_KIND.get(event.pane.id or "")
+        if kind is not None and self._active_package is not None:
+            self._ensure_package_tab(self._active_package, kind)
+
+    def _ensure_package_tab(self, name: str, kind: str) -> None:
+        """Render cached tab content or kick a background fetch for ``kind``."""
+        if self._render_tab(name, kind):
             return
-        if name in self._pending_fetches:
+        key = (name, kind)
+        if key in self._pending_fetches:
             return
-        self._pending_fetches.add(name)
-        if not self._status_active:
-            self._show_panel(f"Fetching info for {name}...")
+        self._pending_fetches.add(key)
+        _, log_id, _ = TAB_PANES[kind]
+        label = {
+            "info": "info",
+            "deps": "dependencies",
+            "files": "files",
+            "changelog": "changelog",
+        }[kind]
+        self._write_log(log_id, f"Fetching {label} for {name}...")
         self.run_worker(
-            self._fetch_package_info(name),
-            name=f"info-{name}",
-            group="info",
+            self._fetch_package_tab(name, kind),
+            name=f"{kind}-{name}",
+            group="details",
             exit_on_error=False,
         )
 
-    async def _fetch_package_info(self, name: str) -> None:
-        """Lazy ``dnf info`` → ``_info_cache``, rendered only if still active.
-
-        ``dnf info`` is unprivileged (no sudo). We filter to 7 keys
-        (Name/Summary/Version/Release/Size/URL/Description) rather than render
-        the full output — see PLAN.md bundle 3 for the proposed full-output tab.
-        The ``name == self._active_package`` guard avoids clobbering the panel
-        if the user selected a different package while this fetch ran, and the
-        ``not _status_active`` guard keeps a late render from splicing itself
-        into a dnf action's streaming log (the action's completion path
-        re-renders the panel when it ends).
-        """
+    async def _fetch_package_tab(self, name: str, kind: str) -> None:
+        """Lazy unprivileged dnf query for one detail tab, cached to disk."""
+        if kind == "info":
+            command = ("dnf", "info", name)
+        elif kind == "deps":
+            command = ("dnf", "-q", "repoquery", "--requires", name)
+        elif kind == "files":
+            command = ("dnf", "-q", "repoquery", "--files", name)
+        else:
+            command = ("dnf", "-q", "repoquery", "--changelogs", name)
         try:
-            returncode, stdout, _ = await self._communicate("dnf", "info", name)
+            returncode, stdout, stderr = await self._communicate(*command)
         finally:
-            self._pending_fetches.discard(name)
+            self._pending_fetches.discard((name, kind))
         if returncode != 0:
+            error = stderr.decode(errors="replace").strip() or f"error {returncode}"
+            self._write_log(
+                TAB_PANES[kind][1], f"Could not fetch {kind} for {name}:\n{error}"
+            )
+            if name == self._active_package:
+                self.notify(f"Could not fetch {kind} for {name}", severity="error")
             return
-        lines = [
-            line.strip()
-            for line in stdout.decode().splitlines()
-            if re.match(r"^(Name|Summary|Version|Release|Size|URL|Description)", line.strip())
-        ]
-        info = "\n".join(lines)
-        self._info_cache[name] = info
-        if name == self._active_package and not self._status_active:
-            self._show_panel(self._format_info(name, info))
+        output = stdout.decode(errors="replace")
+        if kind == "info":
+            lines = [
+                line.strip()
+                for line in output.splitlines()
+                if re.match(
+                    r"^(Name|Summary|Version|Release|Size|URL|Description)",
+                    line.strip(),
+                )
+            ]
+            text = "\n".join(lines) or f"No info for {name}"
+        elif kind in ("deps", "files"):
+            lines = [line.strip() for line in output.splitlines() if line.strip()]
+            fallback = "No dependencies" if kind == "deps" else "No files"
+            text = "\n".join(lines) if lines else fallback
+        else:
+            lines = [line.rstrip() for line in output.splitlines()]
+            while lines and not lines[0].strip():
+                lines.pop(0)
+            while lines and not lines[-1].strip():
+                lines.pop()
+            if len(lines) > 400:
+                lines = lines[:400] + ["", "... (truncated)"]
+            text = "\n".join(lines) if lines else "No changelog available"
+        getattr(self, TAB_PANES[kind][2])[name] = text
+        await self._save_detail_cache(name)
+        if name == self._active_package:
+            self._render_tab(name, kind)
+
+    @staticmethod
+    def _is_sudo_expired(stderr: bytes) -> bool:
+        lowered = stderr.lower()
+        return (
+            b"a password is required" in lowered
+            or b"no password was provided" in lowered
+        )
+
+    def _handle_sudo_expired(self) -> None:
+        self.notify(
+            "Sudo session expired — please restart dnfseek",
+            severity="error",
+        )
+        self.exit(
+            result="dnfseek: sudo session expired. "
+            "Re-run the app to reauthenticate."
+        )
+
+    @staticmethod
+    def _preview_args_for(args: list[str]) -> list[str]:
+        """Turn a privileged dnf argv into a ``--assumeno`` preview argv."""
+        rest = [arg for arg in args[1:] if arg != "-y"]
+        return ["dnf", "--assumeno", *rest]
+
+    @staticmethod
+    def _dnf_subcommand(args: list[str]) -> str:
+        for token in args[1:]:
+            if not token.startswith("-"):
+                return token
+        return ""
+
+    @staticmethod
+    def _clean_preview_output(stdout: bytes, stderr: bytes) -> str:
+        text = (stdout + b"\n" + stderr).decode(errors="replace").replace("\r", "\n")
+        lines: list[str] = []
+        for raw in text.splitlines():
+            line = raw.rstrip()
+            stripped = line.strip()
+            if not stripped:
+                if lines and lines[-1] != "":
+                    lines.append("")
+                continue
+            if re.search(r"\d+% \|", stripped):
+                continue
+            if stripped.startswith("Last metadata expiration check:"):
+                continue
+            if stripped in {"Updating and loading repositories:", "Repositories loaded."}:
+                continue
+            if stripped.startswith("Operation aborted by the user"):
+                continue
+            lines.append(line)
+        while lines and not lines[0]:
+            lines.pop(0)
+        while lines and not lines[-1]:
+            lines.pop()
+        return "\n".join(lines)
+
+    async def _preview_and_run(
+        self,
+        args: list[str],
+        *,
+        success_msg: str,
+        name: str | None = None,
+        installed: str | None = None,
+        title: str | None = None,
+        reverse_deps_name: str | None = None,
+    ) -> None:
+        """Preview a privileged dnf transaction, confirm it, then run it."""
+        self._last_sudo_action = time.monotonic()
+        preview_args = self._preview_args_for(args)
+        self._show_status(self._action_status(args, name))
+        queries = [self._communicate("sudo", "-n", *preview_args)]
+        if reverse_deps_name is not None:
+            queries.append(
+                self._communicate(
+                    "dnf",
+                    "-q",
+                    "repoquery",
+                    "--installed",
+                    "--whatrequires",
+                    reverse_deps_name,
+                )
+            )
+        try:
+            results = await asyncio.gather(*queries)
+        finally:
+            self._hide_status()
+        returncode, stdout, stderr = results[0]
+        if returncode != 0 and self._is_sudo_expired(stderr):
+            self._handle_sudo_expired()
+            return
+        cleaned = self._clean_preview_output(stdout, stderr)
+        reverse_lines: list[str] = []
+        if len(results) > 1:
+            rc_rev, out_rev, _ = results[1]
+            if rc_rev == 0:
+                reverse_lines = [
+                    line.strip()
+                    for line in out_rev.decode(errors="replace").splitlines()
+                    if line.strip()
+                ]
+        lowered = cleaned.lower()
+        if not cleaned.strip() or "nothing to do" in lowered:
+            self._write_log("output_log", cleaned or "Nothing to do.")
+            self._activate_tab("output")
+            self.notify("Nothing to do — transaction cancelled", severity="warning")
+            return
+        if returncode != 0 and "transaction summary" not in lowered:
+            self._write_log("output_log", cleaned or "Preview failed.")
+            self._activate_tab("output")
+            self.notify("Could not prepare transaction", severity="error")
+            return
+        body = cleaned
+        if reverse_lines:
+            body += (
+                "\n\nReverse dependencies (installed packages requiring this):\n"
+                + "\n".join(f"  {line}" for line in reverse_lines)
+            )
+        modal_title = title or self._action_status(args, name)
+        if reverse_lines:
+            modal_title += f"  ({len(reverse_lines)} reverse dependencies)"
+        confirmed = await self.push_screen_wait(ConfirmScreen(modal_title, body))
+        if not confirmed:
+            self.notify("Cancelled", timeout=2)
+            return
+        await self._run_dnf(
+            args, success_msg=success_msg, name=name, installed=installed
+        )
+
+    def _queue_previewed_action(
+        self,
+        args: list[str],
+        *,
+        success_msg: str,
+        name: str | None = None,
+        installed: str | None = None,
+        title: str | None = None,
+        reverse_deps_name: str | None = None,
+    ) -> None:
+        worker_name = f"action-{name}" if name else f"action-{args[-1]}"
+        self.run_worker(
+            self._preview_and_run(
+                args,
+                success_msg=success_msg,
+                name=name,
+                installed=installed,
+                title=title,
+                reverse_deps_name=reverse_deps_name,
+            ),
+            name=worker_name,
+            group="dnf",
+            exclusive=True,
+            exit_on_error=False,
+        )
 
     def action_install(self) -> None:
-        """``i`` — install the highlighted package via ``dnf install``.
-
-        The four package actions share a shape: guard (no selection / wrong
-        state) → notify → spawn ``_run_dnf`` in a ``group="dnf"`` exclusive
-        worker. ``installed="add"|"remove"|None`` tells ``_run_dnf`` which
-        ``_mark_*`` helper to run on success so the in-memory + disk caches
-        stay consistent.
-        """
+        """``i`` — install the highlighted package via ``dnf install``."""
         name = self._selected_package()
         if name is None:
             self.notify("No package selected", severity="warning")
@@ -945,18 +1951,12 @@ class DnfseekApp(App):
         if name in self._installed:
             self.notify(f"{name} is already installed", severity="warning")
             return
-        self.notify(f"Installing {name}...", timeout=2)
-        self.run_worker(
-            self._run_dnf(
-                ["dnf", "install", "-y", name],
-                success_msg=f"Installed: {name}",
-                name=name,
-                installed="add",
-            ),
-            name=f"install-{name}",
-            group="dnf",
-            exclusive=True,
-            exit_on_error=False,
+        self._queue_previewed_action(
+            ["dnf", "install", "-y", name],
+            success_msg=f"Installed: {name}",
+            name=name,
+            installed="add",
+            title=f"Review install: {name}",
         )
 
     def action_remove(self) -> None:
@@ -968,18 +1968,13 @@ class DnfseekApp(App):
         if name not in self._installed:
             self.notify(f"{name} is not installed", severity="warning")
             return
-        self.notify(f"Removing {name}...", timeout=2)
-        self.run_worker(
-            self._run_dnf(
-                ["dnf", "remove", "-y", name],
-                success_msg=f"Removed: {name}",
-                name=name,
-                installed="remove",
-            ),
-            name=f"remove-{name}",
-            group="dnf",
-            exclusive=True,
-            exit_on_error=False,
+        self._queue_previewed_action(
+            ["dnf", "remove", "-y", name],
+            success_msg=f"Removed: {name}",
+            name=name,
+            installed="remove",
+            title=f"Review remove: {name}",
+            reverse_deps_name=name,
         )
 
     def action_reinstall(self) -> None:
@@ -991,30 +1986,15 @@ class DnfseekApp(App):
         if name not in self._installed:
             self.notify(f"{name} is not installed", severity="warning")
             return
-        self.notify(f"Reinstalling {name}...", timeout=2)
-        self.run_worker(
-            self._run_dnf(
-                ["dnf", "reinstall", "-y", name],
-                success_msg=f"Reinstalled: {name}",
-                name=name,
-            ),
-            name=f"reinstall-{name}",
-            group="dnf",
-            exclusive=True,
-            exit_on_error=False,
+        self._queue_previewed_action(
+            ["dnf", "reinstall", "-y", name],
+            success_msg=f"Reinstalled: {name}",
+            name=name,
+            title=f"Review reinstall: {name}",
         )
 
     def action_update_package(self) -> None:
-        """``g`` — upgrade one installed package via ``dnf --refresh upgrade``.
-
-        The ``--refresh`` makes the privileged dnf re-check repo metadata
-        instead of trusting root's cache, which can predate the package
-        versions the (unprivileged) upgradable cache was built from — the
-        "markers say update, dnf says nothing to do" bug. Guards on
-        ``self._upgradable`` (loaded by ``update_cache``) to refuse packages
-        with no pending upgrade. ``_upgradable`` may be empty if the cache
-        wasn't refreshed yet, in which case the guard is skipped.
-        """
+        """``g`` — upgrade one installed package via ``dnf --refresh upgrade``."""
         name = self._selected_package()
         if name is None:
             self.notify("No package selected", severity="warning")
@@ -1025,75 +2005,34 @@ class DnfseekApp(App):
         if self._upgradable and name not in self._upgradable:
             self.notify(f"{name} is already up to date", severity="warning")
             return
-        self.notify(f"Updating {name}...", timeout=2)
-        self.run_worker(
-            self._run_dnf(
-                ["dnf", "--refresh", "upgrade", "-y", name],
-                success_msg=f"Updated: {name}",
-                name=name,
-                installed="upgrade",
-            ),
-            name=f"update-{name}",
-            group="dnf",
-            exclusive=True,
-            exit_on_error=False,
+        self._queue_previewed_action(
+            ["dnf", "--refresh", "upgrade", "-y", name],
+            success_msg=f"Updated: {name}",
+            name=name,
+            installed="upgrade",
+            title=f"Review update: {name}",
         )
 
     def action_deps(self) -> None:
-        """``d`` — show ``dnf repoquery --requires`` for the highlighted package.
-
-        Cache-first into ``_deps_cache``; otherwise spawn ``_fetch_deps`` in
-        the ``"info"`` worker group. Output is rendered through
-        ``_format_info`` to reuse the Actions footer.
-        """
+        """``d`` — show ``dnf repoquery --requires`` in the Dependencies tab."""
         name = self._selected_package()
         if name is None:
             self.notify("No package selected", severity="warning")
             return
-        if name in self._deps_cache:
-            self._show_panel(self._format_info(name, self._deps_cache[name]))
-            return
-        self._show_panel(f"Fetching dependencies for {name}...")
-        self.run_worker(
-            self._fetch_deps(name),
-            name=f"deps-{name}",
-            group="info",
-            exit_on_error=False,
-        )
-
-    async def _fetch_deps(self, name: str) -> None:
-        """Fetch and cache a package's requirements (unprivileged repoquery)."""
-        returncode, stdout, _ = await self._communicate(
-            "dnf", "repoquery", "--requires", name
-        )
-        if returncode != 0:
-            self._show_panel(f"Could not fetch dependencies for {name}")
-            self.notify(f"Could not fetch dependencies for {name}", severity="error")
-            return
-        deps = [line.strip() for line in stdout.decode().splitlines() if line.strip()]
-        text = "\n".join(deps) if deps else "No dependencies"
-        self._deps_cache[name] = text
-        self._show_panel(self._format_info(name, text))
+        self._active_package = name
+        self._load_detail_cache(name)
+        self._clear_package_tabs(name)
+        self._activate_tab("deps")
+        self._ensure_package_tab(name, "deps")
 
     def _restore_package_info(self, name: str) -> None:
-        """Re-show info for a package after a dnf action mutated state.
-
-        Cache hit → render immediately; a fetch already in flight is left to
-        render on completion; otherwise kick a fresh ``dnf info`` fetch (the
-        cached entry was just invalidated by ``_mark_*``).
-        """
+        """Re-show info after a dnf action, switching back from Output."""
         self._active_package = name
-        if name in self._info_cache:
-            self._show_panel(self._format_info(name, self._info_cache[name]))
-        elif name in self._pending_fetches:
-            return
-        else:
-            self.run_worker(
-                self._fetch_package_info(name),
-                name=f"info-{name}",
-                group="info",
-                exit_on_error=False,
-            )
+        self._load_detail_cache(name)
+        if self._current_tab_kind() == "output":
+            self._activate_tab("info")
+        self._clear_package_tabs(name)
+        self._ensure_package_tab(name, "info")
 
     def _start_cache_sync(
         self,
@@ -1129,8 +2068,7 @@ class DnfseekApp(App):
         self._installed.add(name)
         self._available.discard(name)
         self._upgradable.discard(name)
-        self._info_cache.pop(name, None)
-        self._deps_cache.pop(name, None)
+        self._invalidate_package_cache(name)
         self._rebuild_view_names(self._view_mode)
         self._populate_options()
         self._start_cache_sync(
@@ -1147,8 +2085,7 @@ class DnfseekApp(App):
         self._installed.discard(name)
         self._available.add(name)
         self._upgradable.discard(name)
-        self._info_cache.pop(name, None)
-        self._deps_cache.pop(name, None)
+        self._invalidate_package_cache(name)
         self._rebuild_view_names(self._view_mode)
         self._populate_options()
         self._start_cache_sync(
@@ -1166,8 +2103,7 @@ class DnfseekApp(App):
         """
         upgradable_changed = name in self._upgradable
         self._upgradable.discard(name)
-        self._info_cache.pop(name, None)
-        self._deps_cache.pop(name, None)
+        self._invalidate_package_cache(name)
         self._rebuild_view_names(self._view_mode)
         self._populate_options()
         self._start_cache_sync(upgradable=upgradable_changed)
@@ -1189,8 +2125,8 @@ class DnfseekApp(App):
         pending = set(self._upgradable)
         self._upgradable.clear()
         for name in pending:
-            self._info_cache.pop(name, None)
-            self._deps_cache.pop(name, None)
+            self._invalidate_package_cache(name)
+        await self._clear_all_detail_caches()
         self._rebuild_view_names(self._view_mode)
         self._populate_options()
         output = await self._dnf_list(
@@ -1233,21 +2169,12 @@ class DnfseekApp(App):
             await asyncio.gather(*writes)
 
     def _start_upgrade(self) -> None:
-        """Shared body of upgrade_all / action_upgrade_all.
-
-        Kicks the privileged ``dnf --refresh upgrade -y``.
-        """
-        self.notify("Upgrading all packages...", timeout=2)
-        self.run_worker(
-            self._run_dnf(
-                ["dnf", "--refresh", "upgrade", "-y"],
-                success_msg="All packages upgraded!",
-                installed="upgrade_all",
-            ),
-            name="upgrade_all",
-            group="dnf",
-            exclusive=True,
-            exit_on_error=False,
+        """Shared body of upgrade_all / action_upgrade_all."""
+        self._queue_previewed_action(
+            ["dnf", "--refresh", "upgrade", "-y"],
+            success_msg="All packages upgraded!",
+            installed="upgrade_all",
+            title="Review upgrade all packages",
         )
 
     async def upgrade_all(self) -> None:
@@ -1294,20 +2221,11 @@ class DnfseekApp(App):
         self._show_status(self._action_status(args, name))
         restore_name: str | None = None
         try:
-            self._show_panel(f"Running: {' '.join(args)}")
+            self._write_log("output_log", f"Running: {' '.join(args)}")
+            self._activate_tab("output")
             returncode, stderr = await self._sudo_once(args)
-            if returncode != 0 and (
-                b"a password is required" in stderr.lower()
-                or b"no password was provided" in stderr.lower()
-            ):
-                self.notify(
-                    "Sudo session expired — please restart dnfseek",
-                    severity="error",
-                )
-                self.exit(
-                    result="dnfseek: sudo session expired. "
-                    "Re-run the app to reauthenticate."
-                )
+            if returncode != 0 and self._is_sudo_expired(stderr):
+                self._handle_sudo_expired()
                 return
             if returncode == 0:
                 if self._dnf_noop:
@@ -1335,6 +2253,10 @@ class DnfseekApp(App):
                     elif installed == "upgrade_all":
                         await self._sync_after_upgrade_all()
                         restore_name = self._active_package
+                    elif installed == "history":
+                        await self._clear_all_detail_caches()
+                        self._start_cache_refresh(force=True)
+                        restore_name = self._active_package
                     elif name is not None:
                         restore_name = name
             else:
@@ -1342,7 +2264,7 @@ class DnfseekApp(App):
                 error_text = stderr_text.lower()
                 if stderr:
                     error_lines = stderr_text.splitlines()[-10:]
-                    self._show_panel("\n".join(error_lines))
+                    self._write_log("output_log", "\n".join(error_lines))
                 if "already installed" in error_text:
                     self.notify(
                         f"{name or 'Package'} is already installed", severity="warning"
@@ -1520,12 +2442,12 @@ class DnfseekApp(App):
     def _handle_stream_line(self, line: str) -> None:
         """Per-line sink for ``_sudo_once`` streams.
 
-        Appends the line to the ``#right_panel`` log, flags dnf5's
+        Appends the line to the ``#output_log`` log, flags dnf5's
         ``Nothing to do.`` no-op (which exits 0), and feeds the transaction
         progress parser. Progress UI repaints are throttled to
         ``PROGRESS_REFRESH_INTERVAL`` (and skipped when state didn't change).
         """
-        self._widget("#right_panel", RichLog).write(line)
+        self._widget("#output_log", RichLog).write(line)
         if line == "Nothing to do.":
             self._dnf_noop = True
         if self._parse_progress_line(line):
@@ -1586,7 +2508,7 @@ class DnfseekApp(App):
     @staticmethod
     def _action_status(args: list[str], name: str | None) -> str:
         """Map a dnf argv to the status-bar message shown during the run."""
-        action = args[1]
+        action = DnfseekApp._dnf_subcommand(args)
         if action == "install":
             return f"Installing {name}..."
         if action == "remove":
@@ -1597,13 +2519,13 @@ class DnfseekApp(App):
             if name is not None:
                 return f"Upgrading {name}..."
             return "Upgrading all packages..."
+        if action == "history":
+            return "Undoing transaction..."
         return f"Running: {' '.join(args)}"
 
     def _show_panel(self, text: str) -> None:
-        """Replace the ``#right_panel`` log content (RichLog: clear + write)."""
-        log = self._widget("#right_panel", RichLog)
-        log.clear()
-        log.write(text)
+        """Replace the info tab's log content (kept as the default panel)."""
+        self._write_log("info_log", text)
 
     def _show_status(self, message: str) -> None:
         """Un-hide ``#spinner`` (the ``.hidden`` rule in main.tcss sets display:none) and set ``#options_text``.

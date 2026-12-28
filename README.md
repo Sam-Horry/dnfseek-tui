@@ -77,8 +77,18 @@ All the above actions can be performed from the command palette, as well as:
 | Search all         | Search all available packages                        |
 | Search upgradeable | Search packages that have pending upgrades           |
 | Search installed   | Search installed packages                            |
+| Toggle description search | Match summaries/descriptions as well as names |
+| Package history / undo | Browse recent dnf transactions and undo one     |
+| Manage repositories | Enable/disable repos or show packages from a repo   |
+| Find package provider | Find which package provides a file or command    |
 | Theme              | Change the app theme                                 |
 | Keys               | Shows a help widget with a summary of available keys |
+
+Package actions are previewed in a confirmation dialog (showing the dnf
+transaction summary; removals also list reverse dependencies) before anything
+is changed. The right-hand panel has Info, Deps, Files, Changelog and Output
+tabs, switchable with `F1`-`F5` (or by clicking). Fetched details are cached on
+disk under `~/.cache/dnfseek/details`.
 
 ## Updating
 

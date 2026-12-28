@@ -35,9 +35,11 @@ from rapidfuzz.distance import Indel
 
 from textual.app import App, ComposeResult, SystemCommand
 from textual.binding import Binding
+from textual.command import DiscoveryHit, Hit, Hits
 from textual.containers import Horizontal, Vertical
 from textual.geometry import Size
 from textual.screen import ModalScreen, Screen
+from textual.system_commands import SystemCommandsProvider
 from textual.theme import Theme
 from textual.timer import Timer
 from textual.widgets import (
@@ -270,6 +272,28 @@ class DnfseekInput(Input, inherit_bindings=False):
         for binding in Input.BINDINGS
         if not (set(binding.key.split(",")) & HIJACKED_KEYS)
     ]
+
+
+class OrderedCommandsProvider(SystemCommandsProvider):
+    """SystemCommandsProvider that keeps get_system_commands() ordering.
+
+    Textual's default provider sorts discovery hits alphabetically; preserving
+    the yielded order lets dnfseek put search/refresh/actions first and the
+    built-in Theme/Keys/Quit entries last.
+    """
+
+    async def discover(self) -> Hits:
+        for name, help_text, callback, discover in self.app.get_system_commands(
+            self.screen
+        ):
+            if discover:
+                yield DiscoveryHit(name, callback, help=help_text)
+
+    async def search(self, query: str) -> Hits:
+        matcher = self.matcher(query)
+        for name, help_text, callback, _ in self.app.get_system_commands(self.screen):
+            if (match := matcher.match(name)) > 0:
+                yield Hit(match, matcher.highlight(name), callback, help=help_text)
 
 
 class ConfirmScreen(ModalScreen[bool]):
@@ -711,6 +735,7 @@ class DnfseekApp(App):
     CSS_PATH = "main.tcss"
     TITLE = "dnfseek"
     SUB_TITLE = "a TUI dnf wrapper"
+    COMMANDS = {OrderedCommandsProvider}
 
     # Key → action_* method (textual convention). Listed in the Footer and in
     # the command palette (see ``get_system_commands``). All dnfseek actions are
@@ -842,7 +867,9 @@ class DnfseekApp(App):
 
         with Horizontal():
             with Vertical():
-                yield DnfseekInput(placeholder="Type Package Name", id="input")
+                yield DnfseekInput(
+                    placeholder="/ - Search for a package", id="input"
+                )
                 yield PackageList(id="left_panel", markup=False)
             with Vertical(id="right_panel"):
                 with StaticTabbedContent(id="right_tabs", initial="tab-info"):
@@ -925,32 +952,21 @@ class DnfseekApp(App):
             pass
 
     def get_system_commands(self, screen: Screen) -> Iterable[SystemCommand]:
-        """Populate the command palette (ctrl+p).
-
-        Filters the built-in commands via ``HIDDEN_SYSTEM_COMMANDS`` (note the
-        display-name field is ``command.title``, not ``.name`` — SystemCommand
-        is a NamedTuple), then appends the dnfseek actions.
-        """
-        # keep built-in commands, minus the ones we don't need
-        for command in super().get_system_commands(screen):
-            if command.title not in HIDDEN_SYSTEM_COMMANDS:
-                yield command
-        # custom commands
+        """Populate the command palette (ctrl+p), dnfseek commands first."""
+        # View/search commands, then refresh cache.
         yield SystemCommand(
-            "Upgrade all", "Upgrade all packages with dnf", self.upgrade_all
-        )
-        yield SystemCommand(
-            "Refresh cache", "Refresh the dnf package cache", self.refresh_cache
+            "Search installed", "Search installed packages", self.search_installed
         )
         yield SystemCommand(
             "Search all", "Search all available packages", self.search_all
         )
         yield SystemCommand(
-            "Search installed", "Search installed packages", self.search_installed
-        )
-        yield SystemCommand(
             "Search upgradeable", "Search upgradeable packages", self.search_upgradable
         )
+        yield SystemCommand(
+            "Refresh cache", "Refresh the dnf package cache", self.refresh_cache
+        )
+        # Package actions.
         yield SystemCommand(
             "Install package", "Install the highlighted package with dnf",
             self.action_install,
@@ -968,8 +984,17 @@ class DnfseekApp(App):
             self.action_update_package,
         )
         yield SystemCommand(
+            "Upgrade all", "Upgrade all packages with dnf", self.upgrade_all
+        )
+        yield SystemCommand(
             "Show dependencies", "Show dependencies of the highlighted package",
             self.action_deps,
+        )
+        # Extra tools.
+        yield SystemCommand(
+            "Find package provider",
+            "Search which package provides a file or command (dnf provides)",
+            self.show_provider,
         )
         yield SystemCommand(
             "Toggle description search",
@@ -986,22 +1011,10 @@ class DnfseekApp(App):
             "List, enable/disable repositories, or show a repo's packages",
             self.open_repos,
         )
-        yield SystemCommand(
-            "Find package provider",
-            "Search which package provides a file or command (dnf provides)",
-            self.show_provider,
-        )
-        for label, kind in (
-            ("Show Info tab", "info"),
-            ("Show Dependencies tab", "deps"),
-            ("Show Files tab", "files"),
-            ("Show Changelog tab", "changelog"),
-            ("Show Output tab", "output"),
-        ):
-            yield SystemCommand(
-                label, f"Switch the right panel to the {kind} tab",
-                lambda kind=kind: self.action_select_tab(kind),
-            )
+        # Built-in commands last (Theme/Keys/Quit; hidden ones filtered out).
+        for command in super().get_system_commands(screen):
+            if command.title not in HIDDEN_SYSTEM_COMMANDS:
+                yield command
 
     async def _spawn(self, *args: str) -> asyncio.subprocess.Process:
         """Spawn a PIPEd subprocess and track it for shutdown/cancellation."""
@@ -1952,8 +1965,22 @@ class DnfseekApp(App):
                 )
 
     async def _fetch_package_tab(self, name: str, kind: str) -> None:
-        """Lazy unprivileged dnf query for one detail tab, cached to disk."""
-        if kind == "info":
+        """Fetch one detail tab, cached to disk.
+
+        Installed packages are answered from the local rpm database
+        (``rpm -q...``) — no repo metadata parsing, so no CPU/power spike.
+        Available-only packages fall back to unprivileged ``dnf repoquery``.
+        """
+        if name in self._installed:
+            if kind == "info":
+                command = ("rpm", "-qi", name)
+            elif kind == "deps":
+                command = ("rpm", "-qR", name)
+            elif kind == "files":
+                command = ("rpm", "-ql", name)
+            else:
+                command = ("rpm", "-q", "--changelog", name)
+        elif kind == "info":
             command = ("dnf", "info", name)
         elif kind == "deps":
             command = ("dnf", "-q", "repoquery", "--requires", name)
@@ -1976,13 +2003,18 @@ class DnfseekApp(App):
                 line.strip()
                 for line in output.splitlines()
                 if re.match(
-                    r"^(Name|Summary|Version|Release|Size|URL|Description)",
+                    r"^(Name|Summary|Version|Release|Size|URL|Description|"
+                    r"Architecture|Install Date|License)",
                     line.strip(),
                 )
             ]
             text = "\n".join(lines) or f"No info for {name}"
         elif kind in ("deps", "files"):
-            lines = [line.strip() for line in output.splitlines() if line.strip()]
+            lines = [
+                line.strip()
+                for line in output.splitlines()
+                if line.strip() and not line.strip().startswith("rpmlib(")
+            ]
             fallback = "No dependencies" if kind == "deps" else "No files"
             text = "\n".join(lines) if lines else fallback
         else:

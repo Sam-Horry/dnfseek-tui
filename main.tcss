@@ -82,6 +82,48 @@ Horizontal {
     border: solid $border;
 }
 
+/* Command palette (ctrl+p): a centered panel with side margins, drawn over the
+   app with the same border treatment as the input/list/preview panes. */
+CommandPalette > Vertical {
+    width: 70%;
+    min-width: 50;
+    max-width: 110;
+    height: auto;
+    margin-top: 3;
+    visibility: visible;
+    background: $surface;
+    border: solid $border-blurred;
+}
+
+CommandPalette > Vertical:focus-within {
+    border: solid $border;
+}
+
+CommandPalette #--input {
+    height: auto;
+    border: none;
+    padding: 0 1;
+}
+
+CommandPalette #--input.--list-visible {
+    border-bottom: none;
+}
+
+CommandPalette #--results {
+    overlay: none;
+    height: auto;
+}
+
+CommandPalette LoadingIndicator {
+    display: none;
+    height: auto;
+}
+
+CommandPalette LoadingIndicator.--visible {
+    display: block;
+    visibility: visible;
+}
+
 PasswordScreen {
     align: center middle;
 }

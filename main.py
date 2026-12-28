@@ -176,6 +176,16 @@ class PackageList(OptionList):
         return self.option_count
 
 
+class VimOptionList(OptionList):
+    """OptionList with vim-style j/k movement and l to select."""
+
+    BINDINGS = [
+        Binding("j", "cursor_down", "Down", show=False),
+        Binding("k", "cursor_up", "Up", show=False),
+        Binding("l", "select", "Select", show=False),
+    ]
+
+
 class VimRichLog(RichLog):
     """Right-panel log with vim-style line scrolling.
 
@@ -301,7 +311,7 @@ class ConfirmScreen(ModalScreen[bool]):
 
     BINDINGS = [
         Binding("y,enter", "confirm", "Confirm", show=False),
-        Binding("n,escape", "cancel", "Cancel", show=False),
+        Binding("n,escape,q", "cancel", "Cancel", show=False),
     ]
 
     def __init__(self, title: str, body: str) -> None:
@@ -333,7 +343,7 @@ class HistoryScreen(ModalScreen[tuple[str, str] | None]):
     """
 
     BINDINGS = [
-        Binding("escape", "close", "Close", show=False),
+        Binding("escape,q", "close", "Close", show=False),
         Binding("u", "undo", "Undo selected", show=False),
         Binding("r", "reload", "Reload", show=False),
     ]
@@ -347,10 +357,10 @@ class HistoryScreen(ModalScreen[tuple[str, str] | None]):
         with Vertical(id="history_dialog"):
             yield Static("dnf Transaction History", id="history_title")
             with Horizontal(id="history_body"):
-                yield OptionList(id="history_list", markup=False)
+                yield VimOptionList(id="history_list", markup=False)
                 yield RichLog(id="history_detail", wrap=True, markup=False, max_lines=2000)
             yield Static(
-                "Up/Down: details    u: undo selected    r: reload    Esc: close",
+                "j/k: details    u: undo selected    r: reload    q/Esc: close",
                 id="history_hint",
             )
 
@@ -479,7 +489,7 @@ class RepoScreen(ModalScreen[str | None]):
     """Repository browser: show packages from a repo, toggle enable/disable."""
 
     BINDINGS = [
-        Binding("escape", "close", "Close", show=False),
+        Binding("escape,q", "close", "Close", show=False),
         Binding("t", "toggle", "Toggle enabled", show=False),
         Binding("r", "reload", "Reload", show=False),
     ]
@@ -492,10 +502,10 @@ class RepoScreen(ModalScreen[str | None]):
     def compose(self) -> ComposeResult:
         with Vertical(id="repo_dialog"):
             yield Static("Repositories", id="repo_title")
-            yield OptionList(id="repo_list", markup=False)
+            yield VimOptionList(id="repo_list", markup=False)
             yield Static(
-                "Enter: show packages    t: toggle enabled/disabled    "
-                "r: reload    Esc: close",
+                "j/k: move    Enter/l: show packages    "
+                "t: toggle enabled/disabled    r: reload    q/Esc: close",
                 id="repo_hint",
             )
 
@@ -550,8 +560,8 @@ class RepoScreen(ModalScreen[str | None]):
         enabled = sum(1 for repo in self._repos if repo.get("is_enabled"))
         hint.update(
             f"{enabled} enabled / {len(self._repos)} total    "
-            "Enter: show packages    t: toggle enabled/disabled    "
-            "r: reload    Esc: close"
+            "j/k: move    Enter/l: show packages    "
+            "t: toggle enabled/disabled    r: reload    q/Esc: close"
         )
 
     def _selected_repo(self) -> dict[str, Any] | None:
@@ -630,7 +640,7 @@ class ProvidesScreen(ModalScreen[str | None]):
     """Search which package provides a file or capability (dnf whatprovides)."""
 
     BINDINGS = [
-        Binding("escape", "close", "Close", show=False),
+        Binding("escape,q", "close", "Close", show=False),
     ]
 
     def compose(self) -> ComposeResult:
@@ -642,9 +652,10 @@ class ProvidesScreen(ModalScreen[str | None]):
                 placeholder="e.g. /usr/bin/bash or */ffmpeg",
                 id="provides_input",
             )
-            yield OptionList(id="provides_results", markup=False)
+            yield VimOptionList(id="provides_results", markup=False)
             yield Static(
-                "Enter: search / choose result    Esc: close",
+                "Enter: search / choose result    "
+                "j/k: move    l/Enter: choose    q/Esc: close",
                 id="provides_hint",
             )
 
@@ -705,10 +716,10 @@ class ProvidesScreen(ModalScreen[str | None]):
             results.focus()
             hint.update(
                 f"{len(options)} package(s) provide {query!r} — "
-                "Enter: show in package list    Esc: close"
+                "j/k: move    l/Enter: show in package list    q/Esc: close"
             )
         else:
-            hint.update(f"No package provides {query!r}.    Esc: close")
+            hint.update(f"No package provides {query!r}.    q/Esc: close")
 
     def on_option_list_option_selected(
         self, event: OptionList.OptionSelected

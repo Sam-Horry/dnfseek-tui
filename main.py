@@ -757,8 +757,13 @@ class DnfseekApp(App):
         self._files_cache: dict[str, str] = {}
         self._changelog_cache: dict[str, str] = {}
         self._detail_cache_loaded: set[str] = set()
-        # (package, tab kind) pairs with a fetch worker already in flight.
+        # (package, tab kind) pairs queued/in flight for the background detail
+        # queue (serialized so concurrent dnf repoquery calls don't contend on
+        # the metadata lock, and kept running across tab switches).
         self._pending_fetches: set[tuple[str, str]] = set()
+        self._detail_queue: list[tuple[str, str]] = []
+        self._detail_active: tuple[str, str] | None = None
+        self._detail_worker_running = False
         # Currently-selected package (whose details fill the right-panel tabs).
         self._active_package: str | None = None
         # Repository package view ("repo" mode) state.
@@ -1867,13 +1872,25 @@ class DnfseekApp(App):
             self._ensure_package_tab(self._active_package, kind)
 
     def _ensure_package_tab(self, name: str, kind: str) -> None:
-        """Render cached tab content or kick a background fetch for ``kind``."""
+        """Render cached tab content or enqueue a background fetch for ``kind``.
+
+        Fetches are serialized through a single app-level background queue so
+        switching tabs never cancels or duplicates an in-progress dnf query:
+        leaving a tab while it loads just lets it finish and cache for later.
+        """
         if self._render_tab(name, kind):
             return
         key = (name, kind)
         if key in self._pending_fetches:
+            if name == self._active_package and key in self._detail_queue:
+                self._detail_queue.remove(key)
+                self._detail_queue.insert(0, key)
             return
         self._pending_fetches.add(key)
+        if name == self._active_package:
+            self._detail_queue.insert(0, key)
+        else:
+            self._detail_queue.append(key)
         _, log_id, _ = TAB_PANES[kind]
         label = {
             "info": "info",
@@ -1881,13 +1898,58 @@ class DnfseekApp(App):
             "files": "files",
             "changelog": "changelog",
         }[kind]
-        self._write_log(log_id, f"Fetching {label} for {name}...")
-        self.run_worker(
-            self._fetch_package_tab(name, kind),
-            name=f"{kind}-{name}",
-            group="details",
-            exit_on_error=False,
-        )
+        self._write_log(log_id, f"Loading {label} for {name}...")
+        if not self._detail_worker_running:
+            self._detail_worker_running = True
+            self.run_worker(
+                self._drain_detail_queue(),
+                name="detail-queue",
+                group="details",
+                exit_on_error=False,
+            )
+
+    async def _drain_detail_queue(self) -> None:
+        """Run queued detail fetches one at a time, off the UI's critical path."""
+        try:
+            while self._detail_queue:
+                name, kind = self._detail_queue.pop(0)
+                key = (name, kind)
+                if self._render_tab(name, kind):
+                    self._pending_fetches.discard(key)
+                    continue
+                self._detail_active = key
+                label = {
+                    "info": "info",
+                    "deps": "dependencies",
+                    "files": "files",
+                    "changelog": "changelog",
+                }[kind]
+                self._write_log(TAB_PANES[kind][1], f"Fetching {label} for {name}...")
+                try:
+                    await self._fetch_package_tab(name, kind)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:
+                    self._write_log(
+                        TAB_PANES[kind][1],
+                        f"Could not fetch {kind} for {name}:\n{error}",
+                    )
+                finally:
+                    self._pending_fetches.discard(key)
+                    self._detail_active = None
+        finally:
+            self._detail_active = None
+            self._detail_worker_running = False
+            # A request enqueued in the tiny window before this flag flips
+            # would otherwise wait forever for a worker.
+            if self._detail_queue:
+                self._detail_worker_running = True
+                self.run_worker(
+                    self._drain_detail_queue(),
+                    name="detail-queue",
+                    group="details",
+                    exit_on_error=False,
+                )
 
     async def _fetch_package_tab(self, name: str, kind: str) -> None:
         """Lazy unprivileged dnf query for one detail tab, cached to disk."""
@@ -1899,10 +1961,7 @@ class DnfseekApp(App):
             command = ("dnf", "-q", "repoquery", "--files", name)
         else:
             command = ("dnf", "-q", "repoquery", "--changelogs", name)
-        try:
-            returncode, stdout, stderr = await self._communicate(*command)
-        finally:
-            self._pending_fetches.discard((name, kind))
+        returncode, stdout, stderr = await self._communicate(*command)
         if returncode != 0:
             error = stderr.decode(errors="replace").strip() or f"error {returncode}"
             self._write_log(

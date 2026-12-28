@@ -87,8 +87,15 @@ All the above actions can be performed from the command palette, as well as:
 Package actions are previewed in a confirmation dialog (showing the dnf
 transaction summary; removals also list reverse dependencies) before anything
 is changed. The right-hand panel has Info, Deps, Files, Changelog and Output
-tabs, switchable with `F1`-`F5` (or by clicking). Fetched details are cached on
-disk under `~/.cache/dnfseek/details`.
+tabs, switchable with `F1`-`F5`, by clicking, or with vim keys `h`/`l` while
+the tab bar or content is focused. Fetched details are cached on disk under
+`~/.cache/dnfseek/details`.
+
+Vim-style navigation: `/` focuses the search box, `j`/`k` move the package
+selection; `l` (or Enter) opens the highlighted package; from the tab bar `j`
+focuses the tab content and `j`/`k` scroll it, while `k` at the top returns
+focus to the tab bar. Global `h`/`l` (from tab bar/content) switch right-panel
+tabs.
 
 ## Updating
 

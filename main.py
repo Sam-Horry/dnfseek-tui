@@ -24,6 +24,7 @@ import re
 import shutil
 import tempfile
 import time
+from itertools import zip_longest
 from pathlib import Path
 from statistics import mode
 from typing import Any, Iterable
@@ -48,6 +49,7 @@ from textual.widgets import (
     LoadingIndicator,
     RichLog,
     ProgressBar,
+    ContentSwitcher,
     TabbedContent,
     TabPane,
 )
@@ -55,6 +57,9 @@ from textual.widgets import (
 # must be imported from the private ``_option_list`` module. Used to build the
 # entries of the virtualized left-panel list (see ``_populate_options``).
 from textual.widgets._option_list import Option
+# Private TabbedContent pieces (pinned textual 8.2.8) used by our
+# animation-free tab subclass and h/l/j/k navigation.
+from textual.widgets._tabbed_content import ContentTab, ContentTabs
 
 # On-disk cache of package names, one ``name.arch`` per line. Refreshed from
 # ``dnf`` when missing or older than ``CACHE_MAX_AGE`` (see ``update_cache``);
@@ -77,6 +82,7 @@ TAB_PANES = {
     "changelog": ("tab-changelog", "changelog_log", "_changelog_cache"),
 }
 PANE_TO_KIND = {pane_id: kind for kind, (pane_id, _, _) in TAB_PANES.items()}
+RIGHT_TAB_ORDER = ["info", "deps", "files", "changelog", "output"]
 
 # Persisted selection from the command-palette Theme command; ignored if
 # ``TEXTUAL_THEME`` is set in the environment (see ``_load_saved_theme``).
@@ -161,10 +167,85 @@ class PackageList(OptionList):
         Binding("space", "select", "Select", show=False),
         Binding("j", "cursor_down", "Down", show=False),
         Binding("k", "cursor_up", "Up", show=False),
+        Binding("l", "select", "Select", show=False),
     ]
 
     def get_content_height(self, container: Size, viewport: Size, width: int) -> int:
         return self.option_count
+
+
+class VimRichLog(RichLog):
+    """Right-panel log with vim-style line scrolling.
+
+    ``j`` scrolls down one line; ``k`` scrolls up one line, and at the top of
+    the content moves focus back to the tab bar (so ``k`` acts as "leave the
+    tab content").
+    """
+
+    BINDINGS = [
+        Binding("j", "vim_scroll_down", "Scroll down", show=False),
+        Binding("k", "vim_scroll_up", "Scroll up / leave content", show=False),
+    ]
+
+    def action_vim_scroll_down(self) -> None:
+        self.scroll_down(animate=False)
+        if self.scroll_y >= self.max_scroll_y:
+            self.auto_scroll = True
+
+    def action_vim_scroll_up(self) -> None:
+        if self.scroll_y <= 0:
+            try:
+                tabs = self.screen.query_one(ContentTabs)
+            except Exception:
+                return
+            tabs.focus()
+            return
+        # Don't let live dnf output yank the view back to the bottom while the
+        # user is reading scrollback; re-enabled when they scroll back down.
+        self.auto_scroll = False
+        self.scroll_up(animate=False)
+
+
+class StaticTabbedContent(TabbedContent):
+    """TabbedContent variant that switches tabs without the 0.3s underline slide."""
+
+    def compose(self) -> ComposeResult:
+        pane_content = [
+            self._set_id(
+                (
+                    content
+                    if isinstance(content, TabPane)
+                    else TabPane(title or self.render_str(f"Tab {index}"), content)
+                ),
+                self._generate_tab_id(),
+            )
+            for index, (title, content) in enumerate(
+                zip_longest(self.titles, self._tab_content), 1
+            )
+        ]
+        tabs = [
+            ContentTab(
+                content._title,
+                content.id or "",
+                disabled=content.disabled,
+            )
+            for content in pane_content
+        ]
+        content_tabs = ContentTabs(
+            *tabs, active=self._initial or None, tabbed_content=self
+        )
+        # Textual's Tabs animates the underline on every active-tab change;
+        # bind a no-animate variant on this instance only (keeps progress bar
+        # and loading spinner animations intact elsewhere).
+        original_highlight = content_tabs._highlight_active
+
+        def static_highlight(animate: bool = True) -> None:
+            original_highlight(animate=False)
+
+        content_tabs._highlight_active = static_highlight  # type: ignore[method-assign]
+        yield content_tabs
+        with ContentSwitcher(initial=self._initial or None):
+            yield from pane_content
 
 
 # Editing chords that ``DnfseekApp.BINDINGS`` overrides with app-level actions
@@ -651,6 +732,14 @@ class DnfseekApp(App):
         Binding("f3", "select_tab('files')", "Files tab", show=False),
         Binding("f4", "select_tab('changelog')", "Changelog tab", show=False),
         Binding("f5", "select_tab('output')", "Output tab", show=False),
+        # Vim-style keys (non-priority so the search Input still receives
+        # letters as typed text, and PackageList's j/k/l bindings win when it
+        # has focus).
+        Binding("h", "tab_previous", "Previous tab", show=False),
+        Binding("l", "tab_next", "Next tab", show=False),
+        Binding("j", "vim_down", "Focus content", show=False),
+        Binding("k", "vim_up", "Focus tabs", show=False),
+        Binding("slash", "focus_search", "Search", show=False),
     ]
 
     def __init__(self) -> None:
@@ -751,25 +840,25 @@ class DnfseekApp(App):
                 yield DnfseekInput(placeholder="Type Package Name", id="input")
                 yield PackageList(id="left_panel", markup=False)
             with Vertical(id="right_panel"):
-                with TabbedContent(id="right_tabs", initial="tab-info"):
+                with StaticTabbedContent(id="right_tabs", initial="tab-info"):
                     with TabPane("Info", id="tab-info"):
-                        yield RichLog(
+                        yield VimRichLog(
                             id="info_log", wrap=True, markup=False, max_lines=2000
                         )
                     with TabPane("Deps", id="tab-deps"):
-                        yield RichLog(
+                        yield VimRichLog(
                             id="deps_log", wrap=True, markup=False, max_lines=2000
                         )
                     with TabPane("Files", id="tab-files"):
-                        yield RichLog(
+                        yield VimRichLog(
                             id="files_log", wrap=True, markup=False, max_lines=2000
                         )
                     with TabPane("Changelog", id="tab-changelog"):
-                        yield RichLog(
+                        yield VimRichLog(
                             id="changelog_log", wrap=True, markup=False, max_lines=2000
                         )
                     with TabPane("Output", id="tab-output"):
-                        yield RichLog(
+                        yield VimRichLog(
                             id="output_log", wrap=True, markup=False, max_lines=2000
                         )
         yield Footer()
@@ -1450,6 +1539,68 @@ class DnfseekApp(App):
             if self._active_package is not None:
                 self._ensure_package_tab(self._active_package, kind)
 
+    def _in_modal_screen(self) -> bool:
+        return isinstance(self.screen, ModalScreen)
+
+    def _right_panel_focused(self) -> bool:
+        focused = self.focused
+        return isinstance(focused, (VimRichLog, ContentTabs))
+
+    def _focus_current_log(self) -> None:
+        kind = self._current_tab_kind()
+        log_id = (
+            "output_log"
+            if kind == "output"
+            else TAB_PANES.get(kind, ("", "info_log", ""))[1]
+        )
+        log = self._widget(f"#{log_id}", VimRichLog)
+        if log.display:
+            log.focus()
+
+    def _switch_right_tab(self, delta: int) -> None:
+        current = self._current_tab_kind()
+        try:
+            index = RIGHT_TAB_ORDER.index(current)
+        except ValueError:
+            index = 0
+        new_kind = RIGHT_TAB_ORDER[(index + delta) % len(RIGHT_TAB_ORDER)]
+        focus_new_log = isinstance(self.focused, VimRichLog)
+        self._activate_tab(new_kind)
+        if new_kind != "output" and self._active_package is not None:
+            self._ensure_package_tab(self._active_package, new_kind)
+        if focus_new_log:
+            self.call_after_refresh(self._focus_current_log)
+
+    def action_tab_previous(self) -> None:
+        if self._in_modal_screen() or not self._right_panel_focused():
+            return
+        self._switch_right_tab(-1)
+
+    def action_tab_next(self) -> None:
+        if self._in_modal_screen() or not self._right_panel_focused():
+            return
+        self._switch_right_tab(1)
+
+    def action_vim_down(self) -> None:
+        """From the tab bar, move focus into the active tab's content."""
+        if self._in_modal_screen():
+            return
+        if isinstance(self.focused, ContentTabs):
+            self._focus_current_log()
+
+    def action_vim_up(self) -> None:
+        """Reserved for leaving right-panel content back to the tab bar."""
+        if self._in_modal_screen():
+            return
+
+    def action_focus_search(self) -> None:
+        """Focus the filter input from anywhere in the main screen."""
+        if self._in_modal_screen():
+            return
+        search_input = self._widget("#input", Input)
+        search_input.focus()
+        search_input.select_all()
+
     async def toggle_description_search(self) -> None:
         """Toggle matching against cached package summaries/descriptions."""
         self._description_search = not self._description_search
@@ -1645,6 +1796,8 @@ class DnfseekApp(App):
         """Replace one right-panel RichLog's content (clear + write)."""
         log = self._widget(f"#{log_id}", RichLog)
         log.clear()
+        if isinstance(log, RichLog):
+            log.auto_scroll = True
         log.write(text)
 
     def _activate_tab(self, kind: str) -> None:

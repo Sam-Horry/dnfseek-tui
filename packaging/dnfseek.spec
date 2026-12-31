@@ -14,7 +14,7 @@
 # submits it to Copr. See packaging/README.md for the one-time setup.
 
 Name:           dnfseek
-Version:        0.2.0
+Version:        0.2.1
 Release:        1%{?dist}
 Summary:        A TUI package browser for Fedora, built with Textual
 
@@ -69,6 +69,9 @@ install -Dpm 0755 dist/dnfseek %{buildroot}%{_bindir}/%{name}
 %{_bindir}/%{name}
 
 %changelog
+* Thu Dec 31 2026 Samuel Horry <211251918+Sam-Horry@users.noreply.github.com> - 0.2.1-1
+- fixed dependency issues
+
 * Mon Dec 28 2026 Samuel Horry <211251918+Sam-Horry@users.noreply.github.com> - 0.2.0-1
 - Added transaction previews and reverse-dependency warnings before package actions
 - Added tabbed package details, background caching, history/undo, repository management and provider lookup

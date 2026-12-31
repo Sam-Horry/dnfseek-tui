@@ -53,15 +53,17 @@ from textual.widgets import (
     ProgressBar,
     ContentSwitcher,
     TabbedContent,
-    TabPane,
 )
 # ``Option`` is NOT exported from ``textual.widgets`` in textual 8.2.8, so it
 # must be imported from the private ``_option_list`` module. Used to build the
 # entries of the virtualized left-panel list (see ``_populate_options``).
 from textual.widgets._option_list import Option
 # Private TabbedContent pieces (pinned textual 8.2.8) used by our
-# animation-free tab subclass and h/l/j/k navigation.
-from textual.widgets._tabbed_content import ContentTab, ContentTabs
+# animation-free tab subclass and h/l/j/k navigation. Import ``TabPane`` from
+# here too: ``textual.widgets.TabPane`` is lazy-loaded via the
+# ``textual.widgets._tab_pane`` shim, which PyInstaller's static analysis does
+# not bundle (it only sees our explicit ``_tabbed_content`` import).
+from textual.widgets._tabbed_content import ContentTab, ContentTabs, TabPane
 
 # On-disk cache of package names, one ``name.arch`` per line. Refreshed from
 # ``dnf`` when missing or older than ``CACHE_MAX_AGE`` (see ``update_cache``);
